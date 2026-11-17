@@ -81,6 +81,16 @@ enum class OffHandGripStyle : std::uint32_t
     Toggle
 };
 
+// Right is the default weapon hand and matches the runtime controller-hand
+// convention (right controller = weapon, left controller = support). Left
+// swaps the physical controllers that fill each role; Phase 2+ routes input,
+// HUD, and visuals from this setting. The default must stay Right bit-for-bit.
+enum class DominantHand : std::uint32_t
+{
+    Right = 0,
+    Left
+};
+
 enum class WorldCrosshairMode : std::uint32_t
 {
     Off = 0,
@@ -174,6 +184,7 @@ struct UserSettingsValues
     bool sniperScopeSmoothingEnabled = true;
     bool menuPointerSmoothingEnabled = true;
     OffHandGripStyle offHandGripStyle = OffHandGripStyle::Hold;
+    DominantHand dominantHand = DominantHand::Right;
     WorldCrosshairMode handWeaponCrosshair =
         WorldCrosshairMode::HitMarkerOnly;
     WorldCrosshairMode mountedWeaponCrosshair = WorldCrosshairMode::On;

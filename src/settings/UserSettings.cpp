@@ -58,6 +58,7 @@ constexpr std::string_view kSniperScopeSmoothingEnabledKey =
 constexpr std::string_view kMenuPointerSmoothingEnabledKey =
     "menu_pointer_smoothing_enabled";
 constexpr std::string_view kOffHandGripStyleKey = "off_hand_grip_style";
+constexpr std::string_view kDominantHandKey = "dominant_hand";
 constexpr std::string_view kHandWeaponCrosshairKey =
     "hand_weapon_3d_crosshair";
 constexpr std::string_view kMountedWeaponCrosshairKey =
@@ -132,6 +133,11 @@ bool IsBoolean(std::string_view value) noexcept
 bool IsOffHandGripStyle(std::string_view value) noexcept
 {
     return value == "hold" || value == "toggle";
+}
+
+bool IsDominantHand(std::string_view value) noexcept
+{
+    return value == "right" || value == "left";
 }
 
 bool IsFirstPersonVisibility(std::string_view value) noexcept
@@ -851,6 +857,15 @@ UserSettingsSchema SeededUserSettingsSchema()
             IsOffHandGripStyle
         },
         {
+            std::string(kDominantHandKey),
+            "right",
+            {
+                "Chooses which physical controller holds the weapon. right keeps the default right-controller weapon hand with the left controller as support; left swaps the roles so the left controller becomes the weapon hand. Phase 1 only records this preference; runtime input, HUD, haptics, and visuals start routing from it in later phases.",
+                "Accepted values: right or left. The default right preserves the existing BFVR behavior bit-for-bit. Applied only after VR Settings > Save."
+            },
+            IsDominantHand
+        },
+        {
             std::string(kHandWeaponCrosshairKey),
             "hit_marker_only",
             {
@@ -1165,6 +1180,14 @@ UserSettingsValues DecodeUserSettings(const UserSettings& settings) noexcept
             : WorldCrosshairMode::Off;
     };
     result.offHandGripStyle = readGripStyle();
+    const auto readDominantHand = [&settings]() {
+        const auto found = settings.values.find(
+            std::string(kDominantHandKey));
+        return found != settings.values.end() && found->second == "left"
+            ? DominantHand::Left
+            : DominantHand::Right;
+    };
+    result.dominantHand = readDominantHand();
     result.handWeaponCrosshair = readCrosshairMode(
         kHandWeaponCrosshairKey,
         WorldCrosshairMode::HitMarkerOnly);
@@ -1421,6 +1444,10 @@ void EncodeUserSettings(
         values.offHandGripStyle == OffHandGripStyle::Toggle
         ? "toggle"
         : "hold";
+    settings.values[std::string(kDominantHandKey)] =
+        values.dominantHand == DominantHand::Left
+        ? "left"
+        : "right";
     const auto encodeCrosshairMode = [](WorldCrosshairMode mode) {
         switch (mode)
         {

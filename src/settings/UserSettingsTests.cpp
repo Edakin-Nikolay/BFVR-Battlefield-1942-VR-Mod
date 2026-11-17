@@ -233,7 +233,7 @@ bool TestProductionSeedAndTypedValues(const std::wstring& directory)
     }
     const auto defaults = store.Defaults();
     const auto decodedDefaults = bfvr::settings::DecodeUserSettings(defaults);
-    if (defaults.values.size() != 48 ||
+    if (defaults.values.size() != 49 ||
         decodedDefaults.playMode != bfvr::settings::PlayMode::Seated ||
         decodedDefaults.artificialTurnMode !=
             bfvr::settings::ArtificialTurnMode::Smooth ||
@@ -530,6 +530,55 @@ bool TestProductionSeedAndTypedValues(const std::wstring& directory)
                 bfvr::settings::ArtificialTurnMode::Snap;
         }();
 }
+bool TestDominantHandDefaultsAndRoundTrip(const std::wstring& directory)
+{
+    UserSettingsStore store;
+    if (!store.Initialize(
+            ConfigPath(directory),
+            bfvr::settings::SeededUserSettingsSchema()))
+    {
+        return false;
+    }
+    const auto defaults = store.Defaults();
+    const auto decodedDefaults = bfvr::settings::DecodeUserSettings(defaults);
+    if (decodedDefaults.dominantHand !=
+        bfvr::settings::DominantHand::Right)
+    {
+        return false;
+    }
+    auto left = decodedDefaults;
+    left.dominantHand = bfvr::settings::DominantHand::Left;
+    auto encoded = defaults;
+    bfvr::settings::EncodeUserSettings(left, encoded);
+    if (!store.Save(encoded))
+    {
+        return false;
+    }
+    const auto reloaded = bfvr::settings::DecodeUserSettings(
+        store.Load().settings);
+    if (reloaded.dominantHand !=
+        bfvr::settings::DominantHand::Left)
+    {
+        return false;
+    }
+    if (ReadText(store.Path()).find("dominant_hand = left") ==
+        std::string::npos)
+    {
+        return false;
+    }
+    // An unrecognized value must fall back to the default Right and must not
+    // mutate the incoming settings map (failure stays observably fail-closed).
+    auto invalid = defaults;
+    invalid.values["dominant_hand"] = "neither";
+    if (bfvr::settings::DecodeUserSettings(invalid).dominantHand !=
+            bfvr::settings::DominantHand::Right ||
+        invalid.values.at("dominant_hand") != "neither")
+    {
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 int wmain()
@@ -543,8 +592,10 @@ int wmain()
     const bool transactional = TestTransactionalContract(directory);
     const bool invalidFallback = TestInvalidFallbackDoesNotOverwrite(directory);
     const bool productionSeed = TestProductionSeedAndTypedValues(directory);
+    const bool dominantHand = TestDominantHandDefaultsAndRoundTrip(directory);
     CleanUp(directory);
-    if (!transactional || !invalidFallback || !productionSeed)
+    if (!transactional || !invalidFallback || !productionSeed ||
+        !dominantHand)
     {
         std::cerr << "BFVR User Settings persistence tests failed.\n";
         return 1;
