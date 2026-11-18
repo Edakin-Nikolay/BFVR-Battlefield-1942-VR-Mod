@@ -1,0 +1,8 @@
+---
+# Local project config for clang-tidy (see G:\Strata\workspace\tools\static_check.py).
+# Conservative on purpose: bug/perf classes plus two safe modernize rules.
+Checks: >
+  -*,bugprone-*,performance-*,modernize-use-nullptr,modernize-use-override
+WarningsAsErrors: ''
+HeaderFilterRegex: 'src/.*'
+FormatStyle: none

@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Pre-commit hook: clang-tidy static analysis (plus cppcheck when installed) over
+# staged C/C++ files. Bypass with SKIP_STATIC=1.
+
+repo_root=$(git rev-parse --show-toplevel)
+if [ -z "$repo_root" ]; then
+  echo "pre-commit: not inside a git work tree; skipping static analysis" >&2
+  exit 0
+fi
+
+if [ "${SKIP_STATIC:-0}" = "1" ]; then
+  echo "pre-commit: SKIP_STATIC=1; skipping static analysis"
+  exit 0
+fi
+
+if [ -n "${PYTHON:-}" ] && [ -f "$PYTHON" ]; then
+  python_bin="$PYTHON"
+elif [ -f "C:/Python38/python.exe" ]; then
+  python_bin="C:/Python38/python.exe"
+elif [ -f "F:/programming/Python311/python.exe" ]; then
+  python_bin="F:/programming/Python311/python.exe"
+elif command -v python >/dev/null 2>&1; then
+  python_bin="python"
+else
+  echo "pre-commit: python interpreter not found" >&2
+  echo "pre-commit: set PYTHON, or bypass with SKIP_STATIC=1" >&2
+  exit 1
+fi
+
+exec "$python_bin" "$repo_root/tools/static_check.py" --repo "$repo_root"
