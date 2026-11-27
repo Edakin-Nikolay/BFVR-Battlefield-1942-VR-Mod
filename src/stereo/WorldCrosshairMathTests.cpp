@@ -149,6 +149,82 @@ bool TestPerEyeProjectionAndRejection()
         !invalidViewport.has_value();
 }
 
+bool TestPerEyeParallaxSignMagnitude()
+{
+    // Common synthetic gun firing along +Z: endpoints at 2 m and 50 m lie on the
+    // x = 0 midline. Even though both share the gun ray, each eye views them
+    // from a different lateral side, so a real horizontal parallax (nonzero
+    // screen-X delta between depths) still arises.
+    Matrix4 fire = Identity();
+    const auto nearPoint =
+        bfvr::stereo::MakeWorldCrosshairEndpointFromFirePose(fire, 2.0F);
+    const auto farPoint =
+        bfvr::stereo::MakeWorldCrosshairEndpointFromFirePose(fire, 50.0F);
+    if (!nearPoint || !farPoint)
+    {
+        return false;
+    }
+
+    // Pinhole projection (reuses the existing fixture's values): NDC_x =
+    // viewX / viewZ, with W / 2 the NDC-to-pixel X scale.
+    Matrix4 perspective = {};
+    perspective.values[0][0] = 1.0F;
+    perspective.values[1][1] = 1.0F;
+    perspective.values[2][2] = 1.001F;
+    perspective.values[2][3] = 1.0F;
+    perspective.values[3][2] = -0.1001F;
+
+    constexpr float kEyeOffset = 0.032F;
+    constexpr float kViewport = 1000.0F;
+    constexpr float kNear = 2.0F;
+    constexpr float kFar = 50.0F;
+
+    // Analytic per-eye signed delta (near minus far) in pixels:
+    //   delta = e * sign * (1/d_near - 1/d_far) * W / 2
+    // with viewX = +e (left) / -e (right); the centered eye (e = 0) gives zero.
+    const float expectedMagnitude =
+        kEyeOffset * (1.0F / kNear - 1.0F / kFar) * kViewport * 0.5F;
+
+    struct EyeCase
+    {
+        float viewX;        // interocular offset in the view matrix [3][0]
+        float expectedSign; // +1 left, -1 right, 0 center (control)
+    };
+    const EyeCase eyes[] = {
+        {kEyeOffset, 1.0F},   // left:  view +e (world -e), +X right
+        {-kEyeOffset, -1.0F}, // right: view -e (world +e)
+        {0.0F, 0.0F}};        // center: no interocular offset
+
+    for (const EyeCase& eye : eyes)
+    {
+        Matrix4 view = Identity();
+        view.values[3][0] = eye.viewX;
+        const auto nearProj = bfvr::stereo::ProjectWorldCrosshairEndpoint(
+            *nearPoint, view, perspective, kViewport, kViewport, 2.0F);
+        const auto farProj = bfvr::stereo::ProjectWorldCrosshairEndpoint(
+            *farPoint, view, perspective, kViewport, kViewport, 2.0F);
+        if (!nearProj || !farProj)
+        {
+            return false;
+        }
+        // Signed analytic comparison covers sign, magnitude, and left/right
+        // symmetry; the zero-sign case is the centered control.
+        if (!Near(nearProj->centerX - farProj->centerX,
+                eye.expectedSign * expectedMagnitude))
+        {
+            return false;
+        }
+        // No vertical disparity: the +X-only offset leaves centerY unchanged
+        // across depths.
+        if (!Near(nearProj->centerY, farProj->centerY))
+        {
+            return false;
+        }
+    }
+
+    return true;
+}
+
 bool TestCrosshairTints()
 {
     using bfvr::settings::CrosshairColor;
@@ -179,7 +255,8 @@ bool TestCrosshairTints()
 int main()
 {
     if (!TestStrictEligibility() || !TestFireEndpoints() ||
-        !TestPerEyeProjectionAndRejection() || !TestCrosshairTints())
+        !TestPerEyeProjectionAndRejection() ||
+        !TestPerEyeParallaxSignMagnitude() || !TestCrosshairTints())
     {
         std::fprintf(stderr, "World crosshair math tests failed.\n");
         return 1;
