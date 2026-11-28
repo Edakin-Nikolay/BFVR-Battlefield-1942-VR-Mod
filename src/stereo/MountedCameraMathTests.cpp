@@ -1,4 +1,5 @@
 #include "stereo/MountedCameraMath.h"
+#include "stereo/StereoMath.h"
 
 #include <cmath>
 #include <cstdio>
@@ -539,6 +540,172 @@ bool TestVolumePolicySelectsDocumentedVolumes() noexcept
         unknown.halfDepth >= air.halfDepth &&
         &land == &bfvr::stereo::kTankStationVolume;
 }
+// Reuses the production anchor inverse to convert a rigid camera-world matrix to
+// its world-to-camera view, validating the round trip back to identity.
+std::optional<Matrix4> CameraWorldToView(const Matrix4& cameraWorld) noexcept
+{
+    const auto view =
+        bfvr::stereo::CaptureD3D8MountedCameraAnchor(Identity(), cameraWorld);
+    if (!view.has_value())
+    {
+        return std::nullopt;
+    }
+    const auto roundTrip =
+        bfvr::stereo::ComposeD3D8MountedCameraFromAnchor(*view, cameraWorld);
+    return roundTrip.has_value() && NearlyEqual(*roundTrip, Identity())
+        ? std::optional<Matrix4>(*view)
+        : std::nullopt;
+}
+
+// P12.3 regression (final): the anchored (gun-decoupled) mounted camera is
+// composed with the OpenXR runtime head as the presentation hook does, then the
+// runtime eye-relative stereo math is exercised against the same synthetic OpenXR
+// poses. A neutral head reproduces the original native pre-HMD camera (no jump),
+// the moved anchor tracks the independent base, the anchored path diverges from a
+// native gun-following camera, and the eye math agrees between direct and staged
+// references while rejecting an extra or missing head, for both eyes.
+bool TestAnchoredMountedHeadActivationAndEyeContrast() noexcept
+{
+    // Synthetic independent rigid base B at its reference pose B0.
+    const Matrix4 baseAtCapture = Translation(10.0F, 2.0F, -4.0F);
+    const Matrix4 cameraInBase = Multiply(
+        Translation(0.0F, 1.4F, -0.5F),
+        Yaw(0.35F));
+    const Matrix4 nativePreHmd = Multiply(cameraInBase, baseAtCapture);
+    const auto anchor = bfvr::stereo::CaptureD3D8MountedCameraAnchor(
+        nativePreHmd, baseAtCapture);
+    if (!anchor.has_value() || !NearlyEqual(*anchor, cameraInBase))
+    {
+        return false;
+    }
+
+    const bfvr::stereo::Pose referenceHead{
+        {0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+
+    // Neutral head activation must reproduce the original native pre-HMD camera
+    // exactly: route the captured anchor through the same production path
+    // (anchor -> camera-world) and then the head compose with the neutral head,
+    // then compare the final matrix to the original native pre-HMD camera. This
+    // exercises the code under test rather than bypassing the anchor step.
+    const auto anchoredAtCapture =
+        bfvr::stereo::ComposeD3D8MountedCameraFromAnchor(*anchor, baseAtCapture);
+    if (!anchoredAtCapture.has_value())
+    {
+        return false;
+    }
+    const auto neutral = bfvr::stereo::ComposeRuntimeHeadWithD3D8Camera(
+        *anchoredAtCapture, referenceHead, referenceHead, 1.0F);
+    if (!neutral.has_value() || !NearlyEqual(*neutral, nativePreHmd))
+    {
+        return false;
+    }
+
+    // Independent base B moves with a noncommuting yaw then translation.
+    const Matrix4 movedBase = Multiply(
+        Yaw(-0.6F),
+        Translation(14.0F, 2.5F, 9.0F));
+    const auto anchoredMoved =
+        bfvr::stereo::ComposeD3D8MountedCameraFromAnchor(*anchor, movedBase);
+    if (!anchoredMoved.has_value())
+    {
+        return false;
+    }
+    // The moved anchor must track the base: catch a silently ignored base move.
+    if (!NearlyEqual(*anchoredMoved, Multiply(cameraInBase, movedBase)))
+    {
+        return false;
+    }
+
+    // Head with independent pitch/roll so its orientation does not commute with
+    // the base yaw; combined with the base translation/rotation the two rigid
+    // transforms are genuinely noncommuting.
+    const bfvr::stereo::Pose currentHead{
+        {0.0F, 1.6F, -0.25F},
+        {0.183013F, 0.683013F, -0.183013F, 0.683013F}};
+    const auto composed = bfvr::stereo::ComposeRuntimeHeadWithD3D8Camera(
+        *anchoredMoved, referenceHead, currentHead, 1.0F);
+    if (!composed.has_value())
+    {
+        return false;
+    }
+
+    // A native gun-following camera inherits the gun yaw; the anchor decouples
+    // from it, so the two composed paths must differ.
+    const Matrix4 nativeAimed = Multiply(
+        Multiply(cameraInBase, Yaw(kHalfPi)),
+        movedBase);
+    const auto nativeComposed = bfvr::stereo::ComposeRuntimeHeadWithD3D8Camera(
+        nativeAimed, referenceHead, currentHead, 1.0F);
+    if (!nativeComposed.has_value() ||
+        NearlyEqual(*composed, *nativeComposed))
+    {
+        return false;
+    }
+
+    // The runtime eye-relative stereo math takes a world-to-camera VIEW, not the
+    // camera-world matrix. Convert each rigid camera with the production inverse
+    // and validate the round trip back to identity.
+    const auto anchoredView = CameraWorldToView(*anchoredMoved);
+    const auto composedView = CameraWorldToView(*composed);
+    if (!anchoredView.has_value() || !composedView.has_value())
+    {
+        return false;
+    }
+
+    const bfvr::stereo::FovTangents fov{-1.0F, 1.0F, 1.0F, -1.0F};
+    const auto projection =
+        bfvr::stereo::MakeD3D8ProjectionFromFovTangents(fov, 0.1F, 100.0F);
+    const auto eyes = bfvr::stereo::ComputeEyePoses(currentHead, 0.064F);
+    if (!projection.has_value() || !eyes.has_value())
+    {
+        return false;
+    }
+
+    // Direct path: anchored base view + reference head -> current eye poses.
+    const auto directPair = bfvr::stereo::MakeRuntimePoseD3D8StereoPair(
+        *anchoredView, *projection, referenceHead,
+        eyes->left, eyes->right, fov, fov, 1.0F);
+    // Staged path: HMD-composed view + current head -> current eye poses. Both
+    // eyes must agree with the direct path (the head is applied consistently).
+    const auto stagedPair = bfvr::stereo::MakeRuntimePoseD3D8StereoPair(
+        *composedView, *projection, currentHead,
+        eyes->left, eyes->right, fov, fov, 1.0F);
+    if (!directPair.has_value() || !stagedPair.has_value())
+    {
+        return false;
+    }
+    if (!NearlyEqual(directPair->leftView, stagedPair->leftView) ||
+        !NearlyEqual(directPair->rightView, stagedPair->rightView))
+    {
+        return false;
+    }
+
+    // Incorrect extra-head: the composed view already holds the head, yet the
+    // math is told the old reference, so the re-applied head must change each eye.
+    const auto extraPair = bfvr::stereo::MakeRuntimePoseD3D8StereoPair(
+        *composedView, *projection, referenceHead,
+        eyes->left, eyes->right, fov, fov, 1.0F);
+    // Missing-head: an uncomposed view with the current head as reference drops
+    // the head entirely, so each eye must differ from the correct pair.
+    const auto missingPair = bfvr::stereo::MakeRuntimePoseD3D8StereoPair(
+        *anchoredView, *projection, currentHead,
+        eyes->left, eyes->right, fov, fov, 1.0F);
+    if (!extraPair.has_value() || !missingPair.has_value())
+    {
+        return false;
+    }
+    // Direct and staged must agree per eye (the head is applied consistently
+    // across both valid constructions), while the incorrect extra-head and
+    // missing-head variants must differ from the correct pair for each eye.
+    return NearlyEqual(directPair->leftView, stagedPair->leftView) &&
+        NearlyEqual(directPair->rightView, stagedPair->rightView) &&
+        !NearlyEqual(directPair->leftView, directPair->rightView) &&
+        !NearlyEqual(directPair->leftView, extraPair->leftView) &&
+        !NearlyEqual(directPair->rightView, extraPair->rightView) &&
+        !NearlyEqual(directPair->leftView, missingPair->leftView) &&
+        !NearlyEqual(directPair->rightView, missingPair->rightView);
+}
+
 struct NamedTest
 {
     const char* name;
@@ -576,6 +743,8 @@ int main()
         {"VolumePolicySelectsDocumentedVolumes",
             TestVolumePolicySelectsDocumentedVolumes},
         {"ClampFailClosedOnInvalidInputs", TestClampFailClosedOnInvalidInputs},
+        {"AnchoredMountedHeadActivationAndEyeContrast",
+            TestAnchoredMountedHeadActivationAndEyeContrast},
     };
 
     bool failed = false;
