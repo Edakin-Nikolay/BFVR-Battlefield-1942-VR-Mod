@@ -540,6 +540,11 @@ bool ReadOccupiedMountedWeaponStationPose(
         }
         stationPose.controlObject = currentControlObject;
         stationPose.stationWorld = copy;
+        // Retain the native FireArms transformation already proven while reading
+        // this armed station. It is a candidate proxy for the live projectile,
+        // not the actual round, and is consumed only by an isolated CAMERA
+        // COMFORT diagnostic when explicitly enabled.
+        stationPose.weaponFireWorld = firePose;
         return true;
     }
     __except (EXCEPTION_EXECUTE_HANDLER)

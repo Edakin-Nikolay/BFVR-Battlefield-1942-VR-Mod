@@ -47,6 +47,12 @@ constexpr DWORD kFireCameraTraceWindowMs = 2500;
 constexpr DWORD kFireCameraTraceSampleIntervalMs = 50;
 constexpr LONG kMaximumFireCameraTraceFramesPerShot = 48;
 constexpr float kRadiansToDegrees = 57.29577951308232F;
+// Isolated CAMERA COMFORT trace for occupied mounted weapon stations. Enabled
+// only by BFVR_MOUNTED_POSE_TRACE=1 together with normal/deep runtime
+// diagnostics, read once at hook init. The budget keeps a left/right/up/down
+// head-motion capture small and bounded: ~10 Hz and a hard cap of 600 rows.
+constexpr DWORD kMountedPoseTraceMinIntervalMs = 100;
+constexpr std::uint32_t kMountedPoseTraceMaxRows = 600;
 
 bfvr::stereo::Pose ToPose(const bfvr::D3D8RuntimeView& view)
 {
@@ -205,6 +211,49 @@ bool IsVerifiedFrustumTarget(const void* target)
         return false;
     }
 }
+
+bool IsMatrixFinite(const bfvr::stereo::Matrix4& matrix) noexcept
+{
+    for (const auto& row : matrix.values)
+    {
+        for (const float value : row)
+        {
+            if (!std::isfinite(value))
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Lossless, locale-invariant encoding of a D3D8 row-major 4x4 matrix as the raw
+// IEEE-754 32-bit words of its 16 elements, each rendered as a fixed eight-digit
+// uppercase hexadecimal value and comma-separated. This is the reviewer-preferred
+// compact form: no locale/decimal ambiguity, no precision loss, and it fits the
+// downstream 700-wide log buffer. Decode: split on ',' into 16 uint32 words and
+// bit-cast (memcpy) each back to float; row r column c is word r*4+c.
+void FormatMatrix4F32Hex(
+    wchar_t* dst,
+    std::size_t capacity,
+    const bfvr::stereo::Matrix4& matrix) noexcept
+{
+    const auto& m = matrix.values;
+    auto bits = [](float value) noexcept -> unsigned int
+    {
+        unsigned int out = 0U;
+        std::memcpy(&out, &value, sizeof(out));
+        return out;
+    };
+    swprintf_s(
+        dst,
+        capacity,
+        L"%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X,%08X",
+        bits(m[0][0]), bits(m[0][1]), bits(m[0][2]), bits(m[0][3]),
+        bits(m[1][0]), bits(m[1][1]), bits(m[1][2]), bits(m[1][3]),
+        bits(m[2][0]), bits(m[2][1]), bits(m[2][2]), bits(m[2][3]),
+        bits(m[3][0]), bits(m[3][1]), bits(m[3][2]), bits(m[3][3]));
+}
 } // namespace
 
 namespace bfvr
@@ -228,6 +277,19 @@ public:
             callback);
         diagnosticsEnabled = IsD3D8RuntimeDiagnosticsEnabled(
             ReadD3D8RuntimeDiagnosticLevel());
+        // Isolated CAMERA COMFORT trace: opt-in only when BFVR_MOUNTED_POSE_TRACE
+        // is exactly "1" and normal/deep runtime diagnostics are active. Read once
+        // here at hook init; default off.
+        {
+            std::array<wchar_t, 8> traceValue = {};
+            const DWORD traceLength = GetEnvironmentVariableW(
+                L"BFVR_MOUNTED_POSE_TRACE",
+                traceValue.data(),
+                static_cast<DWORD>(traceValue.size()));
+            mountedPoseTraceEnabled =
+                diagnosticsEnabled &&
+                traceLength == 1 && traceValue[0] == L'1';
+        }
         target = gameImage == nullptr
             ? nullptr
             : gameImage + kSetTransformationRva;
@@ -604,7 +666,10 @@ private:
             return;
         }
 
-        InterlockedIncrement(&matchingCalls);
+        // Retain the post-increment value as the unique setter-call id for this
+        // invocation. Every active dispatch increments exactly once, so this is a
+        // stable per-call identifier distinct from any frame/tick counter.
+        const LONG matchingCallId = InterlockedIncrement(&matchingCalls);
         stereo::Matrix4 source = {};
         const stereo::Matrix4 previousSource = lastSource;
         const bool previousSourceValid = lastSourceValid;
@@ -770,6 +835,100 @@ private:
                         station.controlObject)
                     : 0,
                 toggleSequence);
+
+        // Isolated CAMERA COMFORT diagnostic for occupied mounted weapon stations
+        // (BFVR_MOUNTED_POSE_TRACE=1 + normal/deep diagnostics). Pure read-only:
+        // it never alters the decoupling, render, or input branches. The
+        // weapon-fire transform is a candidate proxy for the live projectile, not
+        // the actual round; the seat tag is session-local, not a raw control
+        // object; and this setter call is not synchronized to a simulation tick.
+        // Mode is omitted because the decoupling state is not reconciled for this
+        // frame yet.
+        if (mountedPoseTraceEnabled)
+        {
+            // Diagnostic seat-tag generation reuses the station transition already
+            // computed by UpdateMountedCameraControl above. It increments only on a
+            // proven identity change (or the first captured station) so the tag
+            // stays monotonic across reentries after non-readable frames, including
+            // A->B; it is never reset to 0 on an invalid station, and invalid rows
+            // are not emitted so no printable tag needs clearing. No raw control
+            // object is recorded and no unobserved transition is claimed.
+            if (stationValid &&
+                (transition.stationChanged || mountedPoseTraceSeatTag == 0))
+            {
+                ++mountedPoseTraceSeatTag;
+            }
+
+            if (stationValid)
+            {
+                const DWORD now = GetTickCount();
+                if (mountedPoseTraceRows < kMountedPoseTraceMaxRows &&
+                    (mountedPoseTraceRows == 0 ||
+                     now - mountedPoseTraceLastAt >=
+                         kMountedPoseTraceMinIntervalMs))
+                {
+                    mountedPoseTraceLastAt = now;
+                    const bool nativeFinite = IsMatrixFinite(source);
+                    const bool stationFinite =
+                        IsMatrixFinite(station.stationWorld);
+                    const bool fireFinite =
+                        IsMatrixFinite(station.weaponFireWorld);
+                    const int finiteFlag =
+                        (nativeFinite && stationFinite && fireFinite) ? 1 : 0;
+                    wchar_t cameraNative[224] = {};
+                    wchar_t stationWorld[224] = {};
+                    wchar_t weaponFireWorld[224] = {};
+                    FormatMatrix4F32Hex(cameraNative, 224, source);
+                    FormatMatrix4F32Hex(
+                        stationWorld, 224, station.stationWorld);
+                    FormatMatrix4F32Hex(
+                        weaponFireWorld, 224, station.weaponFireWorld);
+                    wchar_t message[640] = {};
+                    // Compose the record into a fixed buffer and verify the format
+                    // result before any callback; never pass composed text as the
+                    // variadic format string.
+                    const int written = swprintf_s(
+                        message,
+                        L"MOUNTED_POSE_TRACE id=%ld seq=%ld seat=%u finite=%d "
+                        L"enc=f32hex cameraNative=%ls stationWorld=%ls weaponFireWorld=%ls",
+                        matchingCallId,
+                        sequence,
+                        mountedPoseTraceSeatTag,
+                        finiteFlag,
+                        cameraNative,
+                        stationWorld,
+                        weaponFireWorld);
+                    if (written > 0 && written < 640)
+                    {
+                        // Reserve the per-render-owner row budget before the
+                        // callback so a re-entrant or repeated dispatch cannot
+                        // double-emit.
+                        const LONG rowNumber =
+                            InterlockedIncrement(&mountedPoseTraceRows);
+                        if (InterlockedCompareExchange(
+                                &firstMountedPoseTraceLogged, 1, 0) == 0)
+                        {
+                            WriteLog(
+                                L"MOUNTED_POSE_TRACE_ARM enc=f32hex maxRows=%u "
+                                L"minIntervalMs=%lu. Capturing occupied mounted-weapon station pose on the active VR render path; weaponFireWorld is a candidate proxy, not the live projectile, and the seat tag is session-local.",
+                                kMountedPoseTraceMaxRows,
+                                kMountedPoseTraceMinIntervalMs);
+                        }
+                        WriteLog(L"%ls", message);
+                        if (rowNumber == kMountedPoseTraceMaxRows)
+                        {
+                            WriteLog(
+                                L"MOUNTED_POSE_TRACE_SUMMARY rows=%u capReached=1 "
+                                L"seatTagMax=%u. Capture stopped at the hard cap; "
+                                L"restart the process to collect another session.",
+                                static_cast<unsigned int>(mountedPoseTraceRows),
+                                mountedPoseTraceSeatTag);
+                        }
+                    }
+                }
+            }
+        }
+
         if (transition.stationChanged)
         {
             WriteLog(
@@ -1431,6 +1590,18 @@ private:
     volatile LONG firstMountedFrustumLogged = 0;
     volatile LONG firstInfantryComfortLogged = 0;
     volatile LONG scopeNormalFovRestorePending = 0;
+    // Isolated CAMERA COMFORT trace state for occupied mounted weapon stations.
+    // Read-only, single render-thread; no extra reads, hooks, addresses, parents,
+    // or ABI beyond the existing active-VR Dispatch path.
+    bool mountedPoseTraceEnabled = false;
+    // Row budget/cap counter must be LONG for InterlockedIncrement; the prior
+    // uint32_t form was an invalid pointer-type for that API.
+    volatile LONG mountedPoseTraceRows = 0;
+    DWORD mountedPoseTraceLastAt = 0;
+    // Session-local monotonic seat tag. No raw control-object identity is stored
+    // or logged; an unknown station resets it to 0.
+    std::uint32_t mountedPoseTraceSeatTag = 0;
+    volatile LONG firstMountedPoseTraceLogged = 0;
     float pendingScopeNormalFov = -1.0F;
     float scopeOverlayRollRadians = 0.0F;
     float requestedInfantryPresentationYawRadians = 0.0F;

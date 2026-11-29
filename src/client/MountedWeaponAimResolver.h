@@ -8,7 +8,14 @@ namespace bfvr
 struct MountedWeaponStationPose
 {
     const void* controlObject = nullptr;
+    // Native station (PlayerControlObject) world transform, sampled above any
+    // child turret bundles.
     stereo::Matrix4 stationWorld = {};
+    // Native FireArms transformation already sampled by this resolver while
+    // proving an armed station. It is a candidate proxy for the live projectile
+    // direction, not the actual round; retained for isolated CAMERA COMFORT
+    // diagnostics and otherwise unused.
+    stereo::Matrix4 weaponFireWorld = {};
 };
 
 struct LocalPlayerControlContext
