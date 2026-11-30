@@ -29,6 +29,7 @@
 #pragma once
 
 #include <cstdint>
+#include <atomic>
 
 namespace bfvr
 {
@@ -70,6 +71,22 @@ void MountedCallbackTraceEndFrustum(long sequence, unsigned int entryToken) noex
 // active state 2). Preserves slot order, processes a small bounded batch outside
 // any measured callback, and emits one explicit cap/drop marker.
 void MountedCallbackTraceDrain(MountedCallbackTraceLogFn log) noexcept;
+
+// Separate, default-off pre-cull shadow. Exact opt-in is documented at arm site.
+// First occupied setter owns it; fixed 96-sample write-once PRE/CONFIRM buffer.
+// PRE records source validity/seat match; CONFIRM compares the existing setter
+// seat and exact matrix bytes. An absent CONFIRM is MISSING offline.
+void MountedCallbackTraceArmPreCull(bool enabled) noexcept;
+void MountedCallbackTracePreCullFrustumSample(
+    long sequence, const std::atomic<bool>* sourceValid) noexcept;
+void MountedCallbackTracePreCullSetterConfirm(
+    long sequence,
+    std::uint32_t epoch,
+    bool stationValid,
+    const void* controlObject,
+    const float* stationWorld16) noexcept;
+std::uint32_t MountedCallbackTracePreCullEpoch() noexcept;
+void MountedCallbackTraceInvalidatePreCull(bool disable) noexcept;
 
 // RAII scopes used by the measured callbacks; forward to the entry/return
 // helpers above. The wrapper samples the armed state at the point of construction

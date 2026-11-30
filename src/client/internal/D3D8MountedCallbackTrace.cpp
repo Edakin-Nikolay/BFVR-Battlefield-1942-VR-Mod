@@ -23,8 +23,11 @@
 #include <cstdio>
 #include <cwchar>
 #include <iterator>
+#include <cstring>
 
 #include <windows.h>
+
+#include "client/MountedWeaponAimResolver.h"
 
 namespace bfvr
 {
@@ -150,6 +153,99 @@ std::uint32_t Emit(MctType type, long sequence, std::uint32_t entryToken)
 }
 } // namespace
 
+namespace
+{
+constexpr std::size_t kPcSamples = 96;
+constexpr std::size_t kPcCapacity = 1 + 2 * kPcSamples;
+constexpr DWORD kPcIntervalMs = 150;
+enum class PcType : std::uint8_t { Start, Pre, Confirm, Terminal };
+struct PcEvent {
+    PcType type{};
+    long sequence = 0;
+    std::uint8_t seat = 0;
+    std::uint8_t matrix = 0;
+    std::uint8_t source = 0;
+    std::atomic<std::uint8_t> ready{0};
+};
+PcEvent gPcEvents[kPcCapacity] = {};
+std::atomic<std::uint32_t> gPcCount{0}, gPcDrain{0};
+constexpr std::uint32_t kPcBusy = 0x80000000u;
+constexpr std::uint32_t kPcClaimed = 0x80000000u;
+std::atomic<std::uint32_t> gPcArmed{0};
+std::atomic<DWORD> gPcOwner{0};
+std::atomic<std::uint32_t> gPcAdmission{0}; // busy bit + first terminal reason
+std::atomic<std::uint32_t> gPcStarted{0};
+std::atomic<std::uint32_t> gPcAttempts{0};
+std::atomic<std::uint32_t> gPcStopReported{0};
+std::atomic<std::uint32_t> gPcCaptureState{1}; // epoch + claimed bit; epoch never wraps
+bool gPcRefValid = false;
+std::uintptr_t gPcRefSeat = 0;
+float gPcRefMatrix[16] = {};
+long gPcStartSeq = 0, gPcHighSeq = 0, gPcPendingSeq = 0;
+DWORD gPcLastSample = 0;
+
+bool PcOwnerStillCurrent(DWORD tid) noexcept
+{
+    return tid != 0 && gPcOwner.load(std::memory_order_acquire) == tid;
+}
+bool PcStopped() noexcept
+{
+    return (gPcAdmission.load(std::memory_order_acquire) & ~kPcBusy) != 0;
+}
+bool PcEnter() noexcept
+{
+    auto state = gPcAdmission.load(std::memory_order_acquire);
+    return state == 0 && gPcAdmission.compare_exchange_strong(
+        state, kPcBusy, std::memory_order_acq_rel);
+}
+void PcLeave() noexcept
+{
+    gPcAdmission.fetch_and(~kPcBusy, std::memory_order_release);
+}
+struct PcGuard
+{
+    bool entered = false;
+    ~PcGuard() { if (entered) PcLeave(); }
+};
+void PcStop(std::uint32_t reason) noexcept;
+bool PcPublish(PcType type, long seq, std::uint8_t seat = 0,
+               std::uint8_t matrix = 0, std::uint8_t source = 0) noexcept
+{
+    if (gPcAdmission.load(std::memory_order_acquire) != kPcBusy) return false;
+    const std::uint32_t i = gPcCount.load(std::memory_order_relaxed);
+    if (i >= kPcCapacity) {
+        PcStop(3);
+        return false;
+    }
+    PcEvent& e = gPcEvents[i];
+    e.type = type; e.sequence = seq; e.seat = seat; e.matrix = matrix; e.source = source;
+    if (gPcAdmission.load(std::memory_order_acquire) != kPcBusy) return false;
+    e.ready.store(1, std::memory_order_release);
+    gPcCount.store(i + 1, std::memory_order_release);
+    return true;
+}
+void PcStop(std::uint32_t reason) noexcept
+{
+    gPcArmed.store(0, std::memory_order_release);
+    auto state = gPcAdmission.load(std::memory_order_acquire);
+    while ((state & ~kPcBusy) == 0 &&
+           !gPcAdmission.compare_exchange_weak(
+               state, (state & kPcBusy) | reason, std::memory_order_acq_rel)) {}
+}
+const wchar_t* PcName(PcType t) noexcept
+{
+    switch (t) {
+    case PcType::Start: return L"START";
+    case PcType::Pre: return L"PRE";
+    case PcType::Confirm: return L"CONFIRM";
+    default: return L"TERMINAL";
+    }
+}
+} // namespace
+
+// Forward declaration (external linkage) so MountedCallbackTraceDrain can call it.
+void MountedCallbackTracePreCullDrain(MountedCallbackTraceLogFn log) noexcept;
+
 void MountedCallbackTraceArm(bool enabled) noexcept
 {
     gArmed.store(enabled ? 1u : 0u, std::memory_order_release);
@@ -235,29 +331,18 @@ void MountedCallbackTraceDrain(MountedCallbackTraceLogFn log) noexcept
     {
         return;
     }
-    // Drain already-captured data even if later disarmed: gated on captured state
-    // (gStarted), not on the current armed admission, so no event is lost.
-    if (gStarted.load(std::memory_order_acquire) == 0)
+    if (gStarted.load(std::memory_order_acquire) != 0)
     {
-        return;
-    }
-    std::uint32_t drained = 0;
-    while (drained < kDrainBatch)
-    {
-        const std::uint32_t idx = gDrainCursor.load(std::memory_order_relaxed);
-        if (idx >= kCapacity)
+        std::uint32_t drained = 0;
+        while (drained < kDrainBatch)
         {
-            break;
-        }
-        MctEvent& e = gEvents[idx];
-        if (e.ready.load(std::memory_order_acquire) == 0)
-        {
-            // Not yet published; preserve slot order and retry next frame.
-            break;
-        }
-        wchar_t message[256] = {};
-        if (e.type == static_cast<std::uint8_t>(MctType::TraceStart))
-        {
+            const std::uint32_t idx = gDrainCursor.load(std::memory_order_relaxed);
+            if (idx >= kCapacity) break;
+            MctEvent& e = gEvents[idx];
+            if (e.ready.load(std::memory_order_acquire) == 0) break;
+            wchar_t message[256] = {};
+            if (e.type == static_cast<std::uint8_t>(MctType::TraceStart))
+            {
             _snwprintf_s(
                 message,
                 std::size(message),
@@ -269,9 +354,9 @@ void MountedCallbackTraceDrain(MountedCallbackTraceLogFn log) noexcept
                 e.threadId,
                 e.sequence,
                 e.entryToken);
-        }
-        else
-        {
+            }
+            else
+            {
             _snwprintf_s(
                 message,
                 std::size(message),
@@ -282,14 +367,14 @@ void MountedCallbackTraceDrain(MountedCallbackTraceLogFn log) noexcept
                 e.threadId,
                 e.sequence,
                 e.entryToken);
+            }
+            log(message);
+            gDrainCursor.store(idx + 1, std::memory_order_relaxed);
+            ++drained;
         }
-        log(message);
-        gDrainCursor.store(idx + 1, std::memory_order_relaxed);
-        ++drained;
-    }
-    if (gCapped.load(std::memory_order_relaxed) != 0 &&
-        gCapMarkerEmitted.exchange(1u, std::memory_order_relaxed) == 0)
-    {
+        if (gCapped.load(std::memory_order_relaxed) != 0 &&
+            gCapMarkerEmitted.exchange(1u, std::memory_order_relaxed) == 0)
+        {
         wchar_t cap[256] = {};
         _snwprintf_s(
             cap,
@@ -300,6 +385,200 @@ void MountedCallbackTraceDrain(MountedCallbackTraceLogFn log) noexcept
             L"restart the process for another session.",
             static_cast<unsigned long>(kCapacity));
         log(cap);
+        }
+    }
+    // Separate shadow drain at the same pinned Present boundary (neutral if unset).
+    MountedCallbackTracePreCullDrain(log);
+}
+
+void MountedCallbackTraceArmPreCull(bool enabled) noexcept
+{
+    if (!enabled) {
+        const bool wasArmed = gPcArmed.exchange(0, std::memory_order_acq_rel) != 0;
+        if (wasArmed) PcStop(1);
+    } else if (gPcOwner.load(std::memory_order_acquire) == 0 &&
+               !PcStopped())
+        gPcArmed.store(1, std::memory_order_release);
+}
+
+void MountedCallbackTracePreCullFrustumSample(
+    long sequence, const std::atomic<bool>* sourceValid) noexcept
+{
+    if (gPcArmed.load(std::memory_order_acquire) == 0 || sequence <= 0) return;
+    const DWORD tid = GetCurrentThreadId(), owner = gPcOwner.load(std::memory_order_acquire);
+    if (owner != 0 && owner != tid) { PcStop(2); return; }
+    if (!PcOwnerStillCurrent(tid) || gPcStarted.load(std::memory_order_acquire) == 0 ||
+        PcStopped()) return;
+    PcGuard guard{PcEnter()};
+    if (!guard.entered) return;
+    if (sequence <= gPcHighSeq) return;
+    gPcHighSeq = sequence;
+    if (gPcPendingSeq != 0 && sequence > gPcPendingSeq) {
+        gPcPendingSeq = 0;
+        if (gPcAttempts.load(std::memory_order_relaxed) >= kPcSamples) {
+            PcStop(3);
+            return;
+        }
+    }
+    if (sequence <= gPcStartSeq || sequence <= 0) return;
+    const DWORD now = GetTickCount();
+    if (now - gPcLastSample < kPcIntervalMs) return;
+    if (gPcAttempts.load(std::memory_order_relaxed) >= kPcSamples) {
+        PcStop(3);
+        return;
+    }
+    gPcAttempts.fetch_add(1, std::memory_order_relaxed);
+    gPcLastSample = now;
+    if (PcStopped() || !PcOwnerStillCurrent(tid)) return;
+    const bool valid = sourceValid != nullptr &&
+        sourceValid->load(std::memory_order_acquire);
+    std::uint8_t seat = 0, src = valid ? 1u : 0u;
+    if (valid) {
+        LocalPlayerControlContext ctx = {};
+        const bool ok = ReadLocalPlayerControlContext(ctx);
+        const bool occupied = ok && ctx.alive && ctx.currentControlObject != nullptr &&
+            ctx.currentControlObject != ctx.defaultControlObject;
+        if (occupied) seat = ctx.currentControlObject ==
+            reinterpret_cast<const void*>(gPcRefSeat) ? 1u : 2u;
+    }
+    if (!PcOwnerStillCurrent(tid) || PcStopped()) return;
+    if (PcPublish(PcType::Pre, sequence, seat, 0, src)) gPcPendingSeq = sequence;
+}
+
+void MountedCallbackTracePreCullSetterConfirm(
+    long sequence,
+    std::uint32_t epoch,
+    bool stationValid,
+    const void* controlObject,
+    const float* stationWorld16) noexcept
+{
+    if (gPcArmed.load(std::memory_order_acquire) == 0 || sequence <= 0) return;
+    const DWORD tid = GetCurrentThreadId(), owner = gPcOwner.load(std::memory_order_acquire);
+    if (owner == 0) {
+        if (PcStopped() || epoch == 0 || !stationValid || controlObject == nullptr ||
+            stationWorld16 == nullptr) return;
+        PcGuard guard{PcEnter()};
+        if (!guard.entered || PcStopped()) return;
+        DWORD expected = 0;
+        if (!gPcOwner.compare_exchange_strong(expected, tid, std::memory_order_acq_rel)) {
+            if (expected != tid) PcStop(2);
+            return;
+        }
+        if (!PcOwnerStillCurrent(tid) || PcStopped()) {
+            DWORD claimed = tid;
+            gPcOwner.compare_exchange_strong(
+                claimed, 0, std::memory_order_release);
+            return;
+        }
+        gPcStartSeq = sequence;
+        gPcRefSeat = reinterpret_cast<std::uintptr_t>(controlObject);
+        std::memcpy(gPcRefMatrix, stationWorld16, sizeof(gPcRefMatrix));
+        gPcRefValid = true;
+        std::uint32_t expectedCapture = epoch;
+        if (!gPcCaptureState.compare_exchange_strong(
+                expectedCapture, epoch | kPcClaimed, std::memory_order_acq_rel) ||
+            PcStopped() || !PcOwnerStillCurrent(tid)) {
+            DWORD claimed = tid;
+            gPcOwner.compare_exchange_strong(
+                claimed, 0, std::memory_order_release);
+            return;
+        }
+        if (!PcPublish(PcType::Start, sequence, 1)) return;
+        gPcStarted.store(1, std::memory_order_release);
+        return;
+    }
+    if (owner != tid) { PcStop(2); return; }
+    if (!PcOwnerStillCurrent(tid) || gPcStarted.load(std::memory_order_acquire) == 0 ||
+        PcStopped()) return;
+    PcGuard guard{PcEnter()};
+    if (!guard.entered) return;
+    if (sequence > gPcHighSeq) {
+        gPcHighSeq = sequence;
+        if (gPcPendingSeq != 0 && sequence > gPcPendingSeq) {
+            gPcPendingSeq = 0;
+            if (gPcAttempts.load(std::memory_order_relaxed) >= kPcSamples) {
+                PcStop(3);
+                return;
+            }
+        }
+    }
+    if (sequence <= gPcStartSeq || sequence != gPcPendingSeq) return;
+    if (!PcOwnerStillCurrent(tid) || PcStopped()) return;
+    std::uint8_t seat = stationValid && controlObject != nullptr
+        ? (controlObject == reinterpret_cast<const void*>(gPcRefSeat) ? 1u : 2u) : 0u;
+    std::uint8_t matrix = gPcRefValid && stationValid && stationWorld16 != nullptr
+        ? (std::memcmp(stationWorld16, gPcRefMatrix, sizeof(gPcRefMatrix)) == 0 ? 1u : 2u) : 0u;
+    if (!PcOwnerStillCurrent(tid) || PcStopped()) return;
+    if (PcPublish(PcType::Confirm, sequence, seat, matrix)) {
+        gPcPendingSeq = 0;
+        if (gPcAttempts.load(std::memory_order_relaxed) >= kPcSamples)
+            PcStop(3); // final attempt permits only its matched confirmation
+    }
+}
+
+void MountedCallbackTraceInvalidatePreCull(bool disable) noexcept
+{
+    auto state = gPcCaptureState.load(std::memory_order_acquire);
+    if ((state & kPcClaimed) != 0 ||
+        (disable && gPcArmed.load(std::memory_order_acquire) != 0)) {
+        PcStop(1);
+        return;
+    }
+    if (gPcArmed.load(std::memory_order_acquire) == 0) return;
+    for (;;) {
+        if ((state & kPcClaimed) != 0) {
+            PcStop(1);
+            return;
+        }
+        if (state == (kPcClaimed - 1)) {
+            PcStop(3); // epoch exhausted; never wrap into a valid stale token
+            return;
+        }
+        if (gPcCaptureState.compare_exchange_weak(
+                state, state + 1, std::memory_order_acq_rel)) return;
+    }
+}
+
+std::uint32_t MountedCallbackTracePreCullEpoch() noexcept
+{
+    if (gPcArmed.load(std::memory_order_acquire) == 0) return 0;
+    const auto state = gPcCaptureState.load(std::memory_order_acquire);
+    return (state & kPcClaimed) == 0 ? state : 0;
+}
+
+// Separate shadow drain at the pinned Present boundary; neutral when unset.
+void MountedCallbackTracePreCullDrain(MountedCallbackTraceLogFn log) noexcept
+{
+    if (log == nullptr)
+    {
+        return;
+    }
+    std::uint32_t n = 0;
+    while (n++ < 24) {
+        const auto i = gPcDrain.load(std::memory_order_relaxed);
+        if (i >= gPcCount.load(std::memory_order_acquire)) break;
+        PcEvent& e = gPcEvents[i];
+        if (!e.ready.load(std::memory_order_acquire)) break;
+        wchar_t msg[256] = {};
+        _snwprintf_s(msg, std::size(msg), _TRUNCATE,
+            L"MCT_PC type=%ls seq=%ld seatVsRef=%u bitsVsRef=%u sourceValid=%u "
+            L"tail=%ls",
+            PcName(e.type), e.sequence, e.seat, e.matrix, e.source,
+            PcStopped() ? L"stop-race-inconclusive" : L"open");
+        log(msg);
+        gPcDrain.store(i + 1, std::memory_order_relaxed);
+    }
+    const auto state = gPcAdmission.load(std::memory_order_acquire);
+    const auto reason = state & ~kPcBusy;
+    if (reason != 0 && (state & kPcBusy) == 0 &&
+        gPcStopReported.load(std::memory_order_acquire) == 0 &&
+        gPcDrain.load(std::memory_order_acquire) == gPcCount.load(std::memory_order_acquire)) {
+        wchar_t msg[128] = {};
+        _snwprintf_s(msg, std::size(msg), _TRUNCATE,
+            L"MCT_PC type=TERMINAL reason=%ls pendingMayBeMissing=1",
+            reason == 1 ? L"stop" : reason == 2 ? L"foreign" : L"cap");
+        log(msg);
+        gPcStopReported.store(1, std::memory_order_release);
     }
 }
 

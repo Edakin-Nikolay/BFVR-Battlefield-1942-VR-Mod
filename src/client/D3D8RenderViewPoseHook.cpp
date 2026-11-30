@@ -301,6 +301,20 @@ public:
                 cbTraceLength == 1 && cbTraceValue[0] == L'1';
             bfvr::diagnostics::MountedCallbackTraceArm(cbTraceArmed);
         }
+        {
+            // Pre-cull mounted shadow trace (BFVR_MOUNTED_PRE_CULL_TRACE): opt-in
+            // only when the env flag is exactly "1" and normal/deep diagnostics are
+            // active. Read once at hook init; default off. Independent of
+            // BFVR_MOUNTED_CALLBACK_TRACE (separate buffer, same Present drain).
+            std::array<wchar_t, 8> pcTraceValue = {};
+            const DWORD pcTraceLength = GetEnvironmentVariableW(
+                L"BFVR_MOUNTED_PRE_CULL_TRACE",
+                pcTraceValue.data(),
+                static_cast<DWORD>(pcTraceValue.size()));
+            const bool pcTraceArmed = diagnosticsEnabled &&
+                pcTraceLength == 1 && pcTraceValue[0] == L'1';
+            bfvr::diagnostics::MountedCallbackTraceArmPreCull(pcTraceArmed);
+        }
         target = gameImage == nullptr
             ? nullptr
             : gameImage + kSetTransformationRva;
@@ -444,7 +458,7 @@ public:
         lastCameraSource = {};
         appliedSourceCamera = {};
         lastSourceValid = false;
-        lastCameraSourceValid = false;
+        lastCameraSourceValid.store(false, std::memory_order_release);
         lastPresentedHead = {};
         lastPresentedHeadValid = false;
         tracedFireSequence = 0;
@@ -466,6 +480,10 @@ public:
         InterlockedExchange(&appliedSourceSequence, 0);
         InterlockedExchange(&scopeOverlayRollSequence, 0);
         InterlockedExchange(&appliedFrustumSequence, 0);
+        // Pre-cull mounted shadow: lean atomic invalidation on ClearPose so the
+        // diagnostic history cannot dangle or persist raw seat values. The
+        // recorder buffer itself is process-lifetime and is intentionally not freed.
+        bfvr::diagnostics::MountedCallbackTraceInvalidatePreCull(false);
     }
 
     void RequestScopeNormalFovRestore(const float normalFov) noexcept
@@ -583,7 +601,10 @@ public:
         gameImage = nullptr;
         appliedSourceCamera = {};
         lastSourceValid = false;
-        lastCameraSourceValid = false;
+        lastCameraSourceValid.store(false, std::memory_order_release);
+        // Pre-cull mounted shadow: terminal invalidation on DisableAndRemove. Lean
+        // atomic only; no history writes from outside the owner thread.
+        bfvr::diagnostics::MountedCallbackTraceInvalidatePreCull(true);
         InterlockedExchange(&requestedTrackingContextGeneration, 0);
         InterlockedExchange(&appliedTrackingContextGeneration, 0);
         InterlockedExchange(&requestedInfantryTrackingContext, 0);
@@ -850,6 +871,8 @@ private:
                 }
             }
         }
+        const std::uint32_t preCullEpoch =
+            bfvr::diagnostics::MountedCallbackTracePreCullEpoch();
         MountedWeaponStationPose station = {};
         const bool stationValid = readable &&
             ReadOccupiedMountedWeaponStationPose(station);
@@ -858,6 +881,16 @@ private:
         // cannot be paired to a valid occupied mounted station.
         bfvr::diagnostics::MountedCallbackTraceMaybeStartOnMountedStation(
             stationValid);
+        // Pre-cull mounted shadow: the first valid occupied setter claims ownership
+        // (CAS) and captures the reference before any history access; each later
+        // setter confirms its ALREADY-READ station against the pre-cull seat and the
+        // captured reference. Reuses the existing station read; no new game read.
+        bfvr::diagnostics::MountedCallbackTracePreCullSetterConfirm(
+            sequence,
+            preCullEpoch,
+            stationValid,
+            station.controlObject,
+            &station.stationWorld.values[0][0]);
         const std::uint32_t toggleSequence = static_cast<std::uint32_t>(
             (std::max)(
                 InterlockedCompareExchange(
@@ -1056,7 +1089,7 @@ private:
         }
 
         lastCameraSource = cameraSource;
-        lastCameraSourceValid = true;
+        lastCameraSourceValid.store(true, std::memory_order_release);
 
         const auto adjusted = readable
             ? stereo::ComposeRuntimeHeadWithD3D8Camera(
@@ -1194,6 +1227,12 @@ private:
             bfvr::diagnostics::MountedCallbackTraceArmed();
         [[maybe_unused]] bfvr::diagnostics::MountedCallbackTraceFrustumScope
             mctFrustumScope(sequence, mctArmedAtSample);
+        // Pre-cull mounted shadow: guarded pointer-only occupied check at the
+        // qualified frustum, BEFORE native cull. Read-only; the only additional
+        // game read is ReadLocalPlayerControlContext (no game methods, no
+        // ReadOccupiedMountedWeaponStationPose). No pose/camera/eligibility change.
+        bfvr::diagnostics::MountedCallbackTracePreCullFrustumSample(
+            sequence, &lastCameraSourceValid);
         return DispatchFrustumSeh(renderView, callerReturn, sequence);
     }
 
@@ -1216,7 +1255,7 @@ private:
                 mountedDecoupled);
         InterlockedIncrement(&frustumMatchingCalls);
         bool poseApplied = false;
-        if (lastCameraSourceValid)
+        if (lastCameraSourceValid.load(std::memory_order_acquire))
         {
             const auto adjusted = stereo::ComposeRuntimeHeadWithD3D8Camera(
                 lastCameraSource,
@@ -1603,7 +1642,7 @@ private:
     stereo::Matrix4 mountedCameraInStation = {};
     const void* mountedControlObject = nullptr;
     bool lastSourceValid = false;
-    bool lastCameraSourceValid = false;
+    std::atomic<bool> lastCameraSourceValid{false};
     D3D8RuntimeView lastPresentedHead = {};
     D3D8RuntimeView tracedFireBaselineHead = {};
     bool lastPresentedHeadValid = false;
