@@ -7,6 +7,42 @@ the current version's section once it is released.
 
 ### Added
 
+- Development branch: experimental `dominant_hand = right|left` routes combat
+  buttons, menu pointers, single-hand haptics, native weapon/arm poses,
+  infantry aim/fire, scope and support. Left-hand poses use each native
+  reference frame and a separate weapon attachment; unsupported frames fail
+  closed. Default remains `right`. Infantry moves with the support stick and
+  turns, jumps, and crouches with the dominant stick; vehicle controls stay
+  unchanged. The left-mode foregrip gate and steering use the same calibrated
+  support wrist as visible IK. Left-mode foregrip steering starts from the
+  support direction at grab instead of snapping to the authored direction,
+  and blends back to one-hand aim after release. The experimental R3 finger
+  mirroring was removed after it visibly deformed the hands.
+  An experimental BAR1918 grip uses palm-local axes for both held wrists
+  when the item and rig match. In verified grip animation states it also
+  mirrors the left thumb and index finger, and the right pair only while
+  holding the foregrip. The held pose stays stable through verified standing
+  and crouching idle cycles. In a left-handed BAR1918 hold the visually held
+  right wrist shifts 2 cm right and 5 cm forward; that offset applies only to
+  this item's held support wrist, not to other items or steering. Reload,
+  weapon raise, and uncertain states keep their native finger poses.
+  The held right thumb turns slightly toward the foregrip; the left middle,
+  ring, and little fingers relax slightly. Wrist placement is unchanged.
+  On the exact BAR1918 rig in left mode the supported right middle,
+  ring, and little fingers also relax slightly, retaining the accepted
+  thumb and left placement.
+  The held right little finger relaxes slightly further; the
+  palm and other fingers are unchanged.
+  In left-handed BAR support the right shoulder is left native when the
+  first IK pass already meets the foregrip target.
+  On the already accepted held left-dominant BAR a pilot rolls only the
+  four anatomical right non-thumb digit finals, as a group, by -2 degrees
+  about the wrist-to-thumb-root axis; the wrist, thumb, left hand, native
+  locals, and the R14 fallback stay untouched. The R14 landmarks estimate
+  the four digit roots 1.5-1.8 mm nearer the functional gun axis but do
+  not establish wood contact or a seam fix. Headset verification is
+  pending and no built or accepted change is claimed.
+
 - The mounted (tank and aircraft) VR head offset is now clamped to the station
   interior volume, so the head cannot move outside the hull and "look through"
   armor. The clamp measures the head offset in the vehicle's own axes, reduces only

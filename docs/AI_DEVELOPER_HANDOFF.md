@@ -324,6 +324,138 @@ These are established behaviors, not cleanup opportunities.
 
 ## Controls
 
+The `feature/left-hand-runtime` branch adds experimental `dominant_hand`
+(`right` by default). It routes fire/alt-fire/reload to the dominant controller,
+use/prone/scoreboard to the other, and menu pointers/hover/one-hand shot haptics
+to the dominant controller. Infantry uses the support stick for movement (and
+off-hand-relative heading) and the dominant stick for turn/jump/crouch. Vehicle
+stick routes, vehicle motion aim and physical input transport stay unchanged.
+Map remains either-hand.
+The native-arm route now has experimental coordinated left weapon/IK/support,
+infantry aim/fire and scope routing. The first headset test confirmed primary
+controller routing, but showed detached wrists and no foregrip acquisition.
+The second headset test confirmed wrist placement and foregrip acquisition.
+R3's finger retarget ran but visibly deformed the hands in the third test;
+R4 leaves the native finger poses intact. An authored left grip remains open.
+R5 isolates palm orientation on BAR1918: primary slot, matching template
+properties, the `plupp` bone in the five-bone item skeleton, and matching
+thumb/index/little root geometry in the soldier template. It reflects the
+socket in item X and palm-local Z, retaining R4 socket positions and finger
+poses. Other items retain R4. The owner accepted both held palm orientations
+on BAR1918 in headset; fingers and release feel remain open. The deep-only
+BAR finger trace observes native finger locals after the matched item attachment
+without changing the pose. Do not generalize the palm result to other items.
+The BAR-only thumb/index retarget writes digit finals after attachment
+read-back, leaving native locals intact. R8 showed the intended grip in
+headset, but native idle cycles interrupted it. R9 samples the neutral grip
+once per matched soldier/skeleton/item and reuses its rotations in verified
+idle states and their single-clip fades, retaining current joint origins.
+An outgoing clip, active overlay, reload, deploy, or unresolved state keeps
+native fingers. The right digits still require that frame's support IK.
+For the verified BAR1918 rig in left mode, the right wrist IK target shifts in
+weapon-local +X/+Z only after the support grip is acquired. The acquisition
+anchor, steering, free-hand pose, and R9 finger policy are unchanged.
+
+R11 turns the right thumb only with same-frame support IK and relaxes the
+left middle, ring, and little fingers only on separately validated chains.
+The extra chains use the existing phase gate and neutral capture; a failure
+leaves those fingers native without disabling the thumb/index grip. Startup
+phase policy is unchanged. R11 contact still needs headset verification.
+
+R12 relaxes the supported right middle, ring, and little fingers on the
+exact BAR rig in left mode, retaining the accepted thumb and left
+placement. The right extra chains were validated independently and
+remain support/phase-gated, with no writes to the unsupported or
+released right hand. The deep-only diagnostic separates pre/post weapon
+basis and target/solved wrist errors. No behavioral wrist change or fix
+is claimed; the seam cause remains unknown.
+
+R13 adds evidence from 600 valid R12 samples: adjacent
+weapon-space target changes stay under 1 mm while the solved right
+wrist jumps up to 8 cm, so no solver branch is proven yet. R13
+retains the wrist behavior and only extends the held right Finger4
+relaxation from 6 to 10 degrees. The deep-only diagnostic compares
+the first native pass with the final pass; no fix is claimed.
+
+R14 adds second-pass evidence and a shoulder-preservation gate. Of 600
+valid samples the first solve met the foregrip target 600 times; the 38
+second-pass misses were over 10 mm, peaking at 76 mm. R14 therefore
+gates the exact BAR rig, hand identity, and right support state so that
+a validated native endpoint within 1 mm is kept and the right shoulder
+repositioning is skipped while the native skeleton still evaluates
+both sides in the existing second pass driven by the left
+foundation. Existing left
+foundation, weapon pose, finger calibration, and fallbacks are
+untouched. Deep diagnostics sample the accepted wrist and digit
+landmarks in gun space for palm fitting; the R14 shape is unchanged.
+In a personally performed headset test of R14, varied hand movement
+while holding the left-dominant BAR showed neither a right support
+wrist jerk nor a slide along the foregrip, and the user considers
+that wrist issue fixed. This acceptance is scoped to that tested
+hold: palm fit and the little-finger line remain open, and no
+right-handed, reload, or other-weapon regression checks were
+performed.
+
+In the stock 67-bone rig, R Hand has six direct children: Finger0-4 and
+Thompson. All 437 render vertices of the stock US right-hand mesh match the
+312 skin bind positions; some have a separate wrist-helper influence. No
+coincident bind positions with differing weights were found. An offline
+2-degree roll about wrist-to-thumb-root moves the four digit roots by 2.8-3.3
+mm, but does not establish inward direction, skin continuity, or live mesh
+ownership. R14 is unchanged.
+
+R15 pilots a -2-degree group roll of only the four anatomical right
+non-thumb digit finals about the wrist-to-thumb-root axis, limited to
+the already accepted held left-dominant BAR. The wrist, thumb, left
+hand, native locals, and the R14 fallback are preserved, and the digit
+finals remain a post-attachment group write. R14 landmark estimates
+place the four digit roots 1.5-1.8 mm nearer the functional gun axis
+but do not establish wood contact or a seam fix. In-headset testing
+while moving the hands at the held left-dominant BAR keeps the right
+support on the foregrip without jerks, the right thumb stays put, and
+the four non-thumb fingers do not noticeably approach the foregrip.
+No meaningful visible fit benefit was observed; this is not a final
+fit acceptance. The thin triangles near the rear grip in the R15 screenshots were
+confirmed by the user to be parts of the left palm made visible
+because the head/view position intersects it, not evidence of an
+R15 artifact; the clipping mechanism itself was not independently
+confirmed. Telemetry: `roll_deg=-2` was observed once for the
+R15 group write. Against a separate R14 sample, the four digit-root
+landmarks moved 2.6-3.4 mm (no contact claim); wrist and thumb
+stayed near-identical at about 0.2 mm across two samples. All 354/354
+held BAR_SUPPORT_TRACE samples report keepNativeRight=1 and the
+final printed ik=0.
+
+Configure it with BFVR stopped and restart both processes. See
+`docs/ru/left-hand-and-asset-pipeline.md` for evidence and remaining phases.
+
+Phase 3 keeps the engine's R Hand attachment but supplies a separately solved
+virtual attachment matrix for the exact local active item. Native R/L bones
+remain anatomical: L is dominant and R is free/support in left mode.
+`BFSoldierReferenceFrames` reads only a signature-backed template skeleton,
+matching live names/topology and rejecting aliases, extra transforms or IK.
+Animated support data is not treated as bind/rest data. Weapon socket axes use
+both global reference bases, but their positions reflect the authored item-space
+points without adding skeleton rest offsets. Each left frame recovers the
+functional gun from the calibrated wrist before/after steering. Left-mode free
+support IK, acquisition, and ordinary steering share one calibrated support wrist.
+In left mode the ordinary steering binding treats the first supported wrist
+ray as neutral in the unsteered gun frame. Subsequent motion steers around the
+same dominant wrist pivot. Explicit release eases the last ordinary correction
+to zero over 120 ms; the right wrist is freed immediately. Binding loss resets
+the transition. Scope entry receives the effective neutral ray while held,
+not during the release tail. Right-hand steering is unchanged.
+Only a matched, focused generation whose native root actually received that
+attachment may publish the left weapon pose. Cache hand identity prevents a
+right pose from becoming left authoritative aim; `TrackedScopeAim` independently
+routes dominant/support while native arms are hidden. Native-arm draws must
+not replay another world delta on top of the substituted attachment.
+The right pose pipeline remains rotation-only; new full-frame placement is
+left-only. Existing right-hand calibration recording is disabled in left mode,
+not silently interpreted as a mirrored calibration. The reported two-hand
+lateral bias is unmeasured; no separate weapon draw offset was added. Headset
+parity and live mod coverage remain unverified.
+
 OpenXR input is normalized in the x64 presenter and converted to recovered
 Battlefield logical input in the Win32 client. Surface vehicles and aircraft
 are separate control branches.
