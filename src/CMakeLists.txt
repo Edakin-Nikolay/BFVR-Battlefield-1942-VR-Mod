@@ -225,6 +225,7 @@ add_library(BFVRClient SHARED
   client/D3D8ImportRoute.cpp
   client/D3D8PresentationConfiguration.cpp
   client/D3D8RenderViewPoseHook.cpp
+  client/internal/D3D8MountedCallbackTrace.cpp
   client/BFSoldierVrMotionFilter.cpp
   client/BFSoldierFirstPersonArmProbe.cpp
   client/BFSoldierLeftGripRotationBinding.cpp

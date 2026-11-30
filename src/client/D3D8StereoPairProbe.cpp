@@ -32,6 +32,7 @@
 #include "bfvr_runtime_diagnostics.hpp"
 #include "presenter/SharedPresentationProtocol.h"
 #include "settings/UserSettings.h"
+#include "client/internal/D3D8MountedCallbackTrace.h"
 
 #include "stereo/D3D8DrawPolicy.h"
 #include "stereo/D3D8FirstPersonArmPolicy.h"
@@ -2104,6 +2105,8 @@ HRESULT WINAPI HookPresent(
         if (IsPresentationMode())
         {
             CompletePresentationFrame(device);
+            bfvr::diagnostics::MountedCallbackTraceDrain(
+                g_callbacks.appendLog);
         }
         else
         {

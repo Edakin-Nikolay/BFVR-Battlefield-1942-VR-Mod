@@ -7,6 +7,7 @@
 #include "client/MountedWeaponAimResolver.h"
 #include "client/D3D8RuntimeDiagnostics.h"
 #include "client/ScopeViewOverlay.h"
+#include "client/internal/D3D8MountedCallbackTrace.h"
 #include "client/VrListenerBasis.h"
 
 #include "stereo/MountedCameraMath.h"
@@ -290,6 +291,16 @@ public:
                 diagnosticsEnabled &&
                 traceLength == 1 && traceValue[0] == L'1';
         }
+        {
+            std::array<wchar_t, 8> cbTraceValue = {};
+            const DWORD cbTraceLength = GetEnvironmentVariableW(
+                L"BFVR_MOUNTED_CALLBACK_TRACE",
+                cbTraceValue.data(),
+                static_cast<DWORD>(cbTraceValue.size()));
+            const bool cbTraceArmed = diagnosticsEnabled &&
+                cbTraceLength == 1 && cbTraceValue[0] == L'1';
+            bfvr::diagnostics::MountedCallbackTraceArm(cbTraceArmed);
+        }
         target = gameImage == nullptr
             ? nullptr
             : gameImage + kSetTransformationRva;
@@ -417,6 +428,10 @@ public:
             infantryPresentationYawRadians, infantryPresentationYawValid);
         MemoryBarrier();
         InterlockedExchange(&requestedSequence, request.sequence);
+        // Lightweight mounted-callback trace: record UpdatePose after its request
+        // sequence publication. No pose/address data; metadata only.
+        bfvr::diagnostics::MountedCallbackTraceRecordUpdatePose(
+            request.sequence);
     }
 
     void ClearPose() noexcept
@@ -665,7 +680,27 @@ private:
             original(renderView, transformation);
             return;
         }
+        // SEH-free wrapper: owns the qualified trace scope, then runs the existing
+        // SEH body (DispatchSeh) unchanged. The armed state and requestedSequence
+        // are sampled together here; if not armed we neither read the sequence nor
+        // construct an active scope, so no fabricated seq=0 can be emitted even if
+        // the trace arms between this sample and the scope's constructor.
+        const bool mctArmedAtSample =
+            bfvr::diagnostics::MountedCallbackTraceArmed();
+        const LONG mctEntrySequence = mctArmedAtSample
+            ? InterlockedCompareExchange(&requestedSequence, 0, 0)
+            : 0;
+        [[maybe_unused]] bfvr::diagnostics::MountedCallbackTraceSetterScope
+            mctSetterScope(mctEntrySequence, mctArmedAtSample);
+        DispatchSeh(renderView, transformation, callerReturn);
+    }
 
+    void DispatchSeh(
+        void* renderView,
+        const void* transformation,
+        const void* callerReturn)
+    {
+        (void)callerReturn;
         // Retain the post-increment value as the unique setter-call id for this
         // invocation. Every active dispatch increments exactly once, so this is a
         // stable per-call identifier distinct from any frame/tick counter.
@@ -818,6 +853,11 @@ private:
         MountedWeaponStationPose station = {};
         const bool stationValid = readable &&
             ReadOccupiedMountedWeaponStationPose(station);
+        // One-shot mounted-callback trace start: reuse the station observation
+        // already computed above (no additional reads). Omits the trigger when it
+        // cannot be paired to a valid occupied mounted station.
+        bfvr::diagnostics::MountedCallbackTraceMaybeStartOnMountedStation(
+            stationValid);
         const std::uint32_t toggleSequence = static_cast<std::uint32_t>(
             (std::max)(
                 InterlockedCompareExchange(
@@ -1144,7 +1184,25 @@ private:
         {
             return originalGetFrustum(renderView);
         }
+        // SEH-free wrapper: owns the qualified trace scope, then runs the existing
+        // SEH body (DispatchFrustumSeh) unchanged. sequence is already sampled by
+        // the gate above (real value, reused; no extra read). The armed state is
+        // sampled here; if not armed at this point the scope is constructed inactive
+        // so no fabricated seq can be emitted even if the trace arms between sample
+        // and the scope's constructor.
+        const bool mctArmedAtSample =
+            bfvr::diagnostics::MountedCallbackTraceArmed();
+        [[maybe_unused]] bfvr::diagnostics::MountedCallbackTraceFrustumScope
+            mctFrustumScope(sequence, mctArmedAtSample);
+        return DispatchFrustumSeh(renderView, callerReturn, sequence);
+    }
 
+    void* DispatchFrustumSeh(
+        void* renderView,
+        const void* callerReturn,
+        LONG sequence)
+    {
+        (void)callerReturn;
         ScopeViewFrameState scope = {};
         const bool scoped = ReadScopeViewFrameState(scope) &&
             std::isfinite(scope.normalFov) && scope.normalFov > 0.0F;
