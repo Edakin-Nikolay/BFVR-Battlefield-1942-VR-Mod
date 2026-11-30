@@ -8,6 +8,7 @@
 #include "client/ScopeViewOverlay.h"
 #include "presenter/SharedPresentationProtocol.h"
 #include "settings/UserSettings.h"
+#include "stereo/DominantHandMath.h"
 #include "stereo/DirectionalLocomotion.h"
 #include "stereo/InfantryAuthoritativeAim.h"
 #include "stereo/SurfaceVehicleDriveMath.h"
@@ -465,12 +466,14 @@ private:
                 sample.hands[kControllerHandLeft];
             const bfvr::D3D8RuntimeControllerHand& right =
                 sample.hands[kControllerHandRight];
+            const bool leftDominant = overlay->userSettings.dominantHand ==
+                bfvr::settings::DominantHand::Left;
             const bool quickMenuHeld = IsHandButtonPressed(
-                right,
+                leftDominant ? left : right,
                 bfvr::shared::kControllerHandButtonPrimary);
             controllerScoreboardHeld =
                 !quickMenuHeld && IsHandButtonPressed(
-                    left,
+                    leftDominant ? right : left,
                     bfvr::shared::kControllerHandButtonSecondary);
         }
 
@@ -858,7 +861,7 @@ private:
         }
         bfvr::stereo::ResetInfantryAuthoritativeAim(
             infantryAuthoritativeAim);
-        rightStickVerticalDirection = 0;
+        turnStickVerticalDirection = 0;
         crouchToggled = false;
         nativeAltFireWasDown = false;
         bfvr::stereo::ResetDigitalLocomotion(infantryMovementDirection);
@@ -894,8 +897,29 @@ private:
         bool multiplayerRoute) noexcept
     {
         RefreshUserSettings();
+        const bool leftDominant = userSettings.dominantHand ==
+            bfvr::settings::DominantHand::Left;
+        const auto& dominant =
+            bfvr::stereo::DominantHandIndex(leftDominant) == 0 ? left : right;
+        const auto& support =
+            bfvr::stereo::SupportHandIndex(leftDominant) == 0 ? left : right;
+        if (handRolesChanged)
+        {
+            // Rebase pulse history; a setting change is not a button press.
+            leftPrimaryWasDown = IsHandButtonPressed(
+                support, bfvr::shared::kControllerHandButtonPrimary);
+            rightSecondaryWasDown = IsHandButtonPressed(
+                dominant, bfvr::shared::kControllerHandButtonSecondary);
+            rightSqueezeHeld =
+                (dominant.flags & bfvr::shared::kControllerHandFlagSqueezeActive) != 0 &&
+                dominant.squeezeValue >= kControllerSqueezePressThreshold;
+            turnStickVerticalDirection =
+                (dominant.flags & bfvr::shared::kControllerHandFlagThumbstickActive) != 0
+                ? ThumbstickDirection(dominant.thumbstickY) : 0;
+            handRolesChanged = false;
+        }
         const bool quickMenuHeld = IsHandButtonPressed(
-            right,
+            dominant,
             bfvr::shared::kControllerHandButtonPrimary);
         const bool nativeAltFireActive = IsInputActive(
             destination,
@@ -972,7 +996,7 @@ private:
 
         if (controlMode == ControllerControlMode::Infantry)
         {
-            if ((left.flags &
+            if ((support.flags &
                     bfvr::shared::kControllerHandFlagThumbstickActive) != 0)
             {
                 // The active Infantry profile binds D/A to c_PIYaw and W/S
@@ -981,9 +1005,9 @@ private:
                 // speed, so the light band uses c_PIWalk and directional
                 // motion remains the game's ordinary full-strength input.
                 float movementX =
-                    ApplyThumbstickDeadzone(left.thumbstickX);
+                    ApplyThumbstickDeadzone(support.thumbstickX);
                 float movementY =
-                    ApplyThumbstickDeadzone(left.thumbstickY);
+                    ApplyThumbstickDeadzone(support.thumbstickY);
                 const float movementMagnitude = std::min(
                     std::hypot(movementX, movementY),
                     1.0F);
@@ -1013,12 +1037,12 @@ private:
                         bfvr::shared::kControllerHandFlagAimOrientationValid |
                         bfvr::shared::kControllerHandFlagAimOrientationTracked;
                     float openXrYaw = 0.0F;
-                    if ((left.flags & requiredAimFlags) == requiredAimFlags &&
+                    if ((support.flags & requiredAimFlags) == requiredAimFlags &&
                         ExtractOpenXRYaw(
-                            left.aimPose.orientationX,
-                            left.aimPose.orientationY,
-                            left.aimPose.orientationZ,
-                            left.aimPose.orientationW,
+                            support.aimPose.orientationX,
+                            support.aimPose.orientationY,
+                            support.aimPose.orientationZ,
+                            support.aimPose.orientationW,
                             openXrYaw))
                     {
                         movementYaw = -openXrYaw;
@@ -1076,8 +1100,11 @@ private:
                 bfvr::shared::kControllerHandFlagAimActive |
                 bfvr::shared::kControllerHandFlagAimOrientationValid |
                 bfvr::shared::kControllerHandFlagAimOrientationTracked;
+            // Infantry authoritative aim tracks the dominant (weapon) hand
+            // rather than the physical right controller, matching the Phase 2+
+            // hand-role routing. Surface/air vehicle motion aim is independent.
             const bool infantryAimTracked =
-                (right.flags & requiredInfantryAimFlags) ==
+                (dominant.flags & requiredInfantryAimFlags) ==
                     requiredInfantryAimFlags;
             bfvr::InfantryAuthoritativeAimRuntimeSample aimRuntime = {};
             const bool aimRuntimeAvailable =
@@ -1159,7 +1186,7 @@ private:
                 }
             }
 
-            if ((right.flags &
+            if ((dominant.flags &
                     bfvr::shared::kControllerHandFlagThumbstickActive) != 0)
             {
                 // Horizontal Smooth/Snap is consumed from this same accepted
@@ -1168,24 +1195,24 @@ private:
                 // it no longer quantizes local camera turn cadence.
                 const int verticalDirection = quickMenuHeld
                     ? 0
-                    : ThumbstickDirection(right.thumbstickY);
+                    : ThumbstickDirection(dominant.thumbstickY);
                 if (!quickMenuHeld && verticalDirection != 0 &&
-                    verticalDirection != rightStickVerticalDirection)
+                    verticalDirection != turnStickVerticalDirection)
                 {
                     jumpAndParachutePressed = verticalDirection > 0;
                     crouchTogglePressed = verticalDirection < 0;
                 }
-                rightStickVerticalDirection = verticalDirection;
+                turnStickVerticalDirection = verticalDirection;
             }
             else
             {
-                rightStickVerticalDirection = 0;
+                turnStickVerticalDirection = 0;
             }
 
         }
         else
         {
-            rightStickVerticalDirection = 0;
+            turnStickVerticalDirection = 0;
             if (controlMode == ControllerControlMode::SurfaceVehicle)
             {
                 if ((left.flags &
@@ -1336,47 +1363,47 @@ private:
             leftTriggerHeld = false;
             rightSqueezeHeld = false;
             leftPrimaryWasDown = IsHandButtonPressed(
-                left,
+                support,
                 bfvr::shared::kControllerHandButtonPrimary);
             rightSecondaryWasDown = IsHandButtonPressed(
-                right,
+                dominant,
                 bfvr::shared::kControllerHandButtonSecondary);
             return;
         }
 
         const bool triggerActive =
-            (right.flags & bfvr::shared::kControllerHandFlagTriggerActive) != 0;
+            (dominant.flags & bfvr::shared::kControllerHandFlagTriggerActive) != 0;
         SetHeldInput(
             destination,
             kLogicalInputFire,
             UpdateAnalogHeld(
                 triggerActive,
-                right.triggerValue,
+                dominant.triggerValue,
                 kControllerTriggerPressThreshold,
                 kControllerTriggerReleaseThreshold,
                 triggerHeld));
         bfvr::PublishHandWeaponRecoilFireHeld(triggerHeld);
 
         const bool leftTriggerActive =
-            (left.flags & bfvr::shared::kControllerHandFlagTriggerActive) != 0;
+            (support.flags & bfvr::shared::kControllerHandFlagTriggerActive) != 0;
         SetHeldInput(
             destination,
             kLogicalInputUse,
             UpdateAnalogHeld(
                 leftTriggerActive,
-                left.triggerValue,
+                support.triggerValue,
                 kControllerTriggerPressThreshold,
                 kControllerTriggerReleaseThreshold,
                 leftTriggerHeld));
 
-        // Left squeeze remains reserved exclusively for off-hand support.
+        // Dominant squeeze owns alt-fire/ADS; support squeeze owns support.
 
         const bool rightSqueezeActive =
-            (right.flags & bfvr::shared::kControllerHandFlagSqueezeActive) != 0;
+            (dominant.flags & bfvr::shared::kControllerHandFlagSqueezeActive) != 0;
         const bool rightSqueezeWasHeld = rightSqueezeHeld;
         const bool rightSqueezeIsHeld = UpdateAnalogHeld(
             rightSqueezeActive,
-            right.squeezeValue,
+            dominant.squeezeValue,
             kControllerSqueezePressThreshold,
             kControllerSqueezeReleaseThreshold,
             rightSqueezeHeld);
@@ -1432,7 +1459,7 @@ private:
 
         const bool pronePressed = TakeRisingEdge(
             IsHandButtonPressed(
-                left,
+                support,
                 bfvr::shared::kControllerHandButtonPrimary),
             leftPrimaryWasDown);
         if (crouchTogglePressed)
@@ -1457,7 +1484,7 @@ private:
             destination,
             kLogicalInputReload,
             TakeRisingEdge(
-                IsHandButtonPressed(right, bfvr::shared::kControllerHandButtonSecondary),
+                IsHandButtonPressed(dominant, bfvr::shared::kControllerHandButtonSecondary),
                 rightSecondaryWasDown));
     }
 
@@ -1554,7 +1581,7 @@ private:
         if (InterlockedCompareExchange(&firstEligibleFrameLogged, 1, 0) == 0)
         {
             WriteLog(
-                L"Controller input overlay accepted its first fresh focused local frame. Infantry layout remains: left stick move; right stick smooth-turn, up jump+parachute, down crouch toggle. Non-default surface control objects use full-direction left throttle/steer plus complementary right-stick and mirrored right-grip-motion turret/station aim; VCAir objects use analogue left throttle/roll and right yaw/pitch (stick up dives). Stick clicks retain vehicle pitch hatch/dive actions. Right trigger fire; right grip emits one multiplayer-infantry alt-fire pulse per press while offline and non-default vehicle/mounted routes retain held alt-fire; left trigger use; A Quick Menu; B reload; X prone; Y native paired scoreboard; left grip off-hand support. Unknown control transitions enable no vehicle-only stick mapping. Logical actions remain independent of configurable keyboard/mouse bindings.");
+                L"Controller input accepted its first fresh focused local frame. Infantry uses the support stick for movement and the dominant stick for turn, jump/parachute and crouch. Vehicle sticks and vehicle motion aim retain their physical routes.");
         }
     }
 
@@ -1610,7 +1637,7 @@ private:
         nativeAltFireWasDown = false;
         leftPrimaryWasDown = false;
         rightSecondaryWasDown = false;
-        rightStickVerticalDirection = 0;
+        turnStickVerticalDirection = 0;
         crouchToggled = false;
         bfvr::stereo::ResetVehicleMotionAim(surfaceVehicleMotionAim);
         bfvr::stereo::ResetDigitalLocomotion(infantryMovementDirection);
@@ -1699,7 +1726,15 @@ private:
         {
             return;
         }
-        if (updated.movementDirection != userSettings.movementDirection)
+        if (updated.dominantHand != userSettings.dominantHand)
+        {
+            triggerHeld = false;
+            leftTriggerHeld = false;
+            rightSqueezeHeld = false;
+            handRolesChanged = true;
+        }
+        if (updated.movementDirection != userSettings.movementDirection ||
+            updated.dominantHand != userSettings.dominantHand)
         {
             bfvr::stereo::ResetDigitalLocomotion(
                 infantryMovementDirection);
@@ -1801,7 +1836,8 @@ private:
     bool nativeAltFireWasDown = false;
     bool leftPrimaryWasDown = false;
     bool rightSecondaryWasDown = false;
-    int rightStickVerticalDirection = 0;
+    bool handRolesChanged = false;
+    int turnStickVerticalDirection = 0;
     bool crouchToggled = false;
     bfvr::stereo::VehicleMotionAimTracker surfaceVehicleMotionAim = {};
     bfvr::stereo::DigitalLocomotionState infantryMovementDirection = {};

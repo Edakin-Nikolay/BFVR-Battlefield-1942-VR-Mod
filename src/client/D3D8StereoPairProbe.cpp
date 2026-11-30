@@ -39,6 +39,7 @@
 #include "stereo/D3D8ProjectedShadowTextureTransform.h"
 #include "stereo/D3D8SemanticDrawPolicy.h"
 #include "stereo/D3D8WaterReflectionTextureBasis.h"
+#include "stereo/DominantHandMath.h"
 #include "stereo/InfantryPresentationTurn.h"
 #include "stereo/StereoMath.h"
 #include "stereo/UiPointerMath.h"

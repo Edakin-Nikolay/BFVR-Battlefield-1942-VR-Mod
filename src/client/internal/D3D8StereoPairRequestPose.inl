@@ -114,6 +114,10 @@ void PrepareRuntimeRenderRequestPose()
         playModeChanged = !g_trackingSettingsInitialized ||
             updatedSettings.playMode != g_trackingUserSettings.playMode;
         trackingSettingsChanged = settingsReloaded || playModeChanged;
+        if (updatedSettings.dominantHand != g_trackingUserSettings.dominantHand)
+        {
+            bfvr::stereo::ResetInfantryPresentationTurn(g_infantryPresentationTurn);
+        }
         g_trackingUserSettings = updatedSettings;
         bfvr::SetSniperScopeSmoothingEnabled(
             updatedSettings.sniperScopeSmoothingEnabled);
@@ -163,16 +167,17 @@ void PrepareRuntimeRenderRequestPose()
         trackingContext.kind == bfvr::D3D8TrackingContextKind::Infantry &&
         trackingContext.token == reinterpret_cast<std::uintptr_t>(
             infantryContext.soldier);
-    const bfvr::D3D8RuntimeControllerHand& rightController =
-        g_runtimeRenderRequest.controllerInput.hands[1];
+    const auto& dominantController = g_runtimeRenderRequest.controllerInput.hands[
+        bfvr::stereo::DominantHandIndex(g_trackingUserSettings.dominantHand ==
+            bfvr::settings::DominantHand::Left)];
     const bool controllerInputAvailable =
         g_runtimeRenderRequest.controllerInput.valid &&
         g_runtimeRenderRequest.controllerInput.sessionFocused;
-    const bool rightThumbstickActive = controllerInputAvailable &&
-        (rightController.flags &
+    const bool turnThumbstickActive = controllerInputAvailable &&
+        (dominantController.flags &
          bfvr::shared::kControllerHandFlagThumbstickActive) != 0;
     const bool quickMenuHeld = controllerInputAvailable &&
-        (rightController.buttons &
+        (dominantController.buttons &
          bfvr::shared::kControllerHandButtonPrimary) != 0;
     const bool smoothTurnMode =
         g_trackingUserSettings.artificialTurnMode ==
@@ -184,9 +189,9 @@ void PrepareRuntimeRenderRequestPose()
                 trackingContext.kind ==
                     bfvr::D3D8TrackingContextKind::Infantry,
             smoothTurnMode,
-            rightThumbstickActive,
+             turnThumbstickActive,
             quickMenuHeld,
-            rightController.thumbstickX,
+             dominantController.thumbstickX,
             g_trackingUserSettings.infantryTurnSpeedPercent,
             g_trackingUserSettings.snapTurnAngleDegrees,
             g_runtimeRenderRequest.predictedDisplayTime,

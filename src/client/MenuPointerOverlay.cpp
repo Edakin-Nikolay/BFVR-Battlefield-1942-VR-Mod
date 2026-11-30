@@ -4,6 +4,7 @@
 #include "client/ControllerHaptics.h"
 #include "presenter/SharedPresentationProtocol.h"
 #include "settings/UserSettings.h"
+#include "stereo/DominantHandMath.h"
 #include "stereo/MainMenuOverlayLayout.h"
 #include "stereo/MainMenuScroll.h"
 #include "stereo/UiPointerMath.h"
@@ -41,7 +42,6 @@ constexpr DWORD kGameInputOk = 20;
 constexpr DWORD kGameInputMouseLookX = 26;
 constexpr DWORD kGameInputMouseLookY = 27;
 constexpr int kBfMenuBattlefieldState = 0;
-constexpr DWORD kControllerHandRight = 1;
 constexpr DWORD kControllerSampleMaximumAgeMs = 125;
 constexpr float kControllerTriggerPressThreshold = 0.60F;
 constexpr float kControllerTriggerReleaseThreshold = 0.45F;
@@ -223,6 +223,7 @@ public:
         scrollRepeat = {};
         pointerSmoother.Reset();
         menuPointerSmoothingEnabled = true;
+        dominantControllerIndex = 1;
         nextSettingsPollAt = 0;
         if (runtimeWidth == 0 || runtimeHeight == 0 ||
             sourceWidth == 0 || sourceHeight == 0)
@@ -563,10 +564,11 @@ private:
             (void)settingsRuntime.ReloadIfChanged();
             if (settingsRuntime.IsReady())
             {
-                menuPointerSmoothingEnabled =
-                    bfvr::settings::DecodeUserSettings(
-                        settingsRuntime.Current())
-                        .menuPointerSmoothingEnabled;
+                const auto values = bfvr::settings::DecodeUserSettings(
+                    settingsRuntime.Current());
+                menuPointerSmoothingEnabled = values.menuPointerSmoothingEnabled;
+                dominantControllerIndex = bfvr::stereo::DominantHandIndex(
+                    values.dominantHand == bfvr::settings::DominantHand::Left);
             }
             nextSettingsPollAt = nowMilliseconds +
                 kSettingsPollMilliseconds;
@@ -639,7 +641,7 @@ private:
                 generation,
                 kControllerSampleMaximumAgeMs);
         const bfvr::D3D8RuntimeControllerHand* right = fresh
-            ? &sample.hands[kControllerHandRight]
+            ? &sample.hands[dominantControllerIndex]
             : nullptr;
         constexpr DWORD requiredAimFlags =
             bfvr::shared::kControllerHandFlagAimActive |
@@ -1090,6 +1092,7 @@ private:
     bool overlayVisibleLastFrame = false;
     bool overlayHoveredLastFrame = false;
     bool menuAnchorValid = false;
+    DWORD dominantControllerIndex = 1;
     bool menuPointerSmoothingEnabled = true;
     ULONGLONG nextSettingsPollAt = 0;
     bfvr::stereo::UiPointerSmoother pointerSmoother = {};

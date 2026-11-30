@@ -4,6 +4,7 @@
 #include "client/BFSoldierOffHandWeaponSteering.h"
 #include "client/ScopedOffHandSupportPoseCache.h"
 #include "client/TrackedScopeAim.h"
+#include "stereo/NativeHandAttachmentPolicy.h"
 #include "client/WeaponPoseRuntimeCache.h"
 #include "stereo/OffHandWeaponSteeringMath.h"
 #include "stereo/ScopeViewMath.h"
@@ -1393,6 +1394,13 @@ private:
 
         const bool newlyActive = requestedWeapon_.load(
             std::memory_order_acquire) != weapon;
+        if (nativePose.physicalWeaponHand == 0 && !nativePose.scopeTrackedGunValid)
+        {
+            // Left entry calibration must use the raw scope basis captured
+            // with this native pose, not a newer controller generation.
+            ClearIfRequested(weapon);
+            return;
+        }
         bfvr::TrackedScopeAimSample trackedPose = {};
         const bool rawTrackedPoseAvailable =
             bfvr::ReadFreshTrackedScopeAim(
@@ -1407,7 +1415,11 @@ private:
                     weapon),
                 supportPose,
                 kNativeArmPoseMaximumAgeMs) &&
-            supportPose.supported;
+            supportPose.supported &&
+            (nativePose.physicalWeaponHand != 0 ||
+                bfvr::stereo::AreNativeHandPoseSamplesMatched(
+                    nativePose.controllerGeneration, nativePose.physicalWeaponHand,
+                    supportPose.controllerGeneration, supportPose.physicalWeaponHand));
         const auto offHandSupportFromGun = supportPoseAvailable
             ? bfvr::stereo::MakeD3D8ScopeAimCorrection(
                   supportPose.predictedSupportWorld,
@@ -1420,7 +1432,8 @@ private:
                   offHandSupportReady
                       ? supportPose.oneHandGunWorld
                       : nativePose.controllerGunWorld,
-                  trackedPose.controllerGunWorld)
+                  nativePose.physicalWeaponHand == 0
+                      ? nativePose.scopeTrackedGunWorld : trackedPose.controllerGunWorld)
             : std::optional<bfvr::stereo::Matrix4>{};
         if (rawTrackedPoseAvailable && !trackedAimCorrection.has_value())
         {

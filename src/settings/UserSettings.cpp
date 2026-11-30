@@ -860,8 +860,8 @@ UserSettingsSchema SeededUserSettingsSchema()
             std::string(kDominantHandKey),
             "right",
             {
-                "Chooses which physical controller holds the weapon. right keeps the default right-controller weapon hand with the left controller as support; left swaps the roles so the left controller becomes the weapon hand. Phase 1 only records this preference; runtime input, HUD, haptics, and visuals start routing from it in later phases.",
-                "Accepted values: right or left. The default right preserves the existing BFVR behavior bit-for-bit. Applied only after VR Settings > Save."
+                "Experimental dominant weapon/controller hand. Left routes weapon pose, native arms, aim/fire, scope and support through validated native attachment/reference frames. Unsupported frames fail closed. Headset validation and left-grip calibration are still pending.",
+                "Accepted values: right or left. Default: right. Edit with BFVR stopped and restart both processes; no handedness menu control is available yet."
             },
             IsDominantHand
         },
