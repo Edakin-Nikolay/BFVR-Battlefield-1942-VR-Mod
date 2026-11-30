@@ -275,6 +275,22 @@ std::optional<Matrix4> MakeD3D8ControllerDirectedNativeHandMatrix(
         : std::nullopt;
 }
 
+std::optional<Matrix4> MakeD3D8AttachedNativeHandMatrix(
+    const Matrix4& functionalWorld,
+    const Matrix4& nativeHandFromFunctionalTransform) noexcept
+{
+    if (!IsRigidTransform(functionalWorld) ||
+        !IsRigidTransform(nativeHandFromFunctionalTransform))
+    {
+        return std::nullopt;
+    }
+    const Matrix4 result = Multiply(
+        nativeHandFromFunctionalTransform, functionalWorld);
+    return IsRigidTransform(result)
+        ? std::optional<Matrix4>(result)
+        : std::nullopt;
+}
+
 std::optional<Matrix4> MakeD3D8FunctionalFromNativeHandTransform(
     const Matrix4& nativeHandWorld,
     const Matrix4& nativeHandFromFunctionalTransform) noexcept

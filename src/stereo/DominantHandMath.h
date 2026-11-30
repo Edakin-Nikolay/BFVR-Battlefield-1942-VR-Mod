@@ -24,4 +24,11 @@ namespace bfvr::stereo
     return leftDominant ? 1U : 0U;
 }
 
+// Physical output mask: left = bit 0, right = bit 1.
+[[nodiscard]] constexpr std::uint32_t DominantHandMask(
+    bool leftDominant) noexcept
+{
+    return 1U << DominantHandIndex(leftDominant);
+}
+
 } // namespace bfvr::stereo

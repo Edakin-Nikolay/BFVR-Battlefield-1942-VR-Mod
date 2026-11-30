@@ -14,7 +14,18 @@ struct BFSoldierAttachmentPoseSample
     const void* skeleton = nullptr;
     long leftHandBone = -1;
     bool leftHandValid = false;
+    stereo::Matrix4 soldierWorld = {};
+    bool soldierWorldValid = false;
+    bool controllerInjected = false;
 };
+
+// Left full-frame retargeting needs authored support, not a solved old-item
+// arm pair whose attachment happened to fall back to the native route.
+[[nodiscard]] inline bool IsNativeAttachmentCalibrationSampleEligible(
+    bool leftRuntime, bool controllerInjected) noexcept
+{
+    return !leftRuntime || !controllerInjected;
+}
 
 // BF1942 updates an attached item's world transform after submitting its hand
 // matrix. Pairing the item transform visible at callback N with the hand from

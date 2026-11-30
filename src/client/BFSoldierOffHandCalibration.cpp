@@ -245,6 +245,17 @@ void LogOverrideProbe(
 namespace bfvr
 {
 
+bool MatchesBFSoldierBar1918PalmTemplate(const void* activeItem, LONG activeItemIndex) noexcept
+{
+    BFSoldierOffHandWeaponFingerprint fingerprint = {};
+    const void* templateAddress = nullptr;
+    return activeItemIndex == 3 && ReadWeaponFingerprint(activeItem, fingerprint, templateAddress) &&
+        std::fabs(fingerprint.zoomFov - 0.5F) <= 0.00001F &&
+        std::fabs(fingerprint.soldierCameraPosition[0] + 0.03F) <= 0.00001F &&
+        std::fabs(fingerprint.soldierCameraPosition[1] + 0.02F) <= 0.00001F &&
+        std::fabs(fingerprint.soldierCameraPosition[2] + 0.07F) <= 0.00001F;
+}
+
 void BFSoldierOffHandCalibration::ConfigureFromEnvironment(
     void (*appendLog)(const wchar_t* message)) noexcept
 {

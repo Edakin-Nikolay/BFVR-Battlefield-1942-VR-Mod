@@ -2,6 +2,13 @@
 #include "client/BFSoldierArmBasisDiagnostics.h"
 #include "client/BFSoldierNativeArmMath.h"
 #include "client/BFSoldierBoneResolver.h"
+#include "client/BFSoldierReferenceFrames.h"
+#include "client/D3D8RuntimeDiagnostics.h"
+#include "client/ControllerInputCache.h"
+#include "client/TrackedScopeAim.h"
+#include "stereo/DominantHandMath.h"
+#include "stereo/NativeHandRetargetMath.h"
+#include "stereo/NativeHandAttachmentPolicy.h"
 #include "client/BFSoldierAttachmentPosePairer.h"
 #include "client/BFSoldierLeftGripRotationBinding.h"
 #include "client/BFSoldierOffHandSupportBinding.h"
@@ -34,6 +41,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <limits>
 #include <cstring>
 #include <optional>
 #include <utility>
@@ -75,8 +83,6 @@ constexpr std::size_t kIkHandleStride = 0x50;
 constexpr std::size_t kMaximumBones = 256;
 constexpr std::size_t kMaximumIkHandles = 512;
 constexpr DWORD kControllerSampleMaximumAgeMs = 125;
-constexpr DWORD kLeftControllerHand = 0;
-constexpr DWORD kRightControllerHand = 1;
 constexpr float kBf1942WorldUnitsPerMeter = 1.0F;
 constexpr float kMaximumLeftHandDisplacement = 1.5F;
 // Move BF1942's floating 1P arm root forward as one unit so shoulder, solved
@@ -93,7 +99,23 @@ constexpr float kMotionProbeMinimumDelta = 0.050F;
 constexpr float kMotionProbeRepeatDelta = 0.150F;
 constexpr LONG kMaximumMotionProbeReports = 12;
 constexpr LONG kStandingPose = 0;
+constexpr DWORD kBarSupportSampleIntervalMs = 100;
+constexpr unsigned kBarSupportSampleMaximum = 600;
 constexpr char kLeftHandBoneName[] = "Bip01 L Hand";
+
+// Bundled per-sample inputs for the stage-localizing BAR support trace. All
+// values are POD snapshots captured inside the skeleton hook; the helper reads
+// them by const reference. No behavior impact.
+struct BarSupportTraceStage
+{
+    bfvr::stereo::Matrix4 firstPassRightFinal = {};
+    bool firstValid = false;
+    bool foundationRight = false;
+    bool foundationLeft = false;
+    bool foundationSecondPass = false;
+    bool keepNativeRight = false;
+    std::optional<float> reachMargin = std::nullopt;
+};
 constexpr BYTE kSkeletonTransformPrefix[] = {
     0x81, 0xEC, 0x90, 0x00, 0x00, 0x00, 0x8B, 0xD1,
     0x8B, 0x42, 0x04, 0x33, 0xC9, 0x85, 0xC0, 0x89,
@@ -181,6 +203,8 @@ struct ArmIkRestore
     std::array<float, 3> gripDelta = {};
     LONG controllerGeneration = 0;
     bool captureMotionProbe = false;
+    bool barSupportRequested = false;
+    bool barSupportOffsetApplied = false;
     bool active = false;
 };
 struct PendingLocalActiveItemAttachment
@@ -188,6 +212,9 @@ struct PendingLocalActiveItemAttachment
     void* soldier = nullptr; void* skeleton = nullptr;
     const Matrix4* handWorld = nullptr; const Matrix4* leftHandWorld = nullptr;
     LONG leftHandBone = -1;
+    LONG rightHandBone = -1;
+    bool controllerInjected = false;
+    bool visiblePass = false;
 };
 struct RightHandFrameContext
 {
@@ -195,6 +222,7 @@ struct RightHandFrameContext
     const void* activeItem = nullptr;
     Matrix4 controllerRightHandWorld = {};
     Matrix4 inverseSoldierWorld = {};
+    std::optional<std::array<float, 3>> calibratedSupportWristLocal;
     bfvr::stereo::ArmVrShoulderAnchors shoulderAnchors = {};
     bfvr::settings::UserSettingsValues armSettings = {};
     LONG controllerGeneration = 0;
@@ -203,6 +231,7 @@ struct RightHandFrameContext
     float presentationYawRadians = 0.0F;
     bool presentationYawValid = false;
     LONG activeItemIndex = -1;
+    LONG nativeRightHandBone = -1;
     bool shoulderAnchorsValid = false;
     bool valid = false;
 };
@@ -215,6 +244,25 @@ struct ActiveItemAlignmentSnapshot
     LONG activeItemIndex = -1;
     LONG leftHandBone = -1;
     bool leftSupportPoseValid = false;
+    std::optional<bfvr::BFSoldierReferenceFrames> referenceFrames;
+    const void* referenceSkeleton = nullptr;
+    Matrix4 nativeRightHandLocal = {};
+    Matrix4 nativeDominantHandLocal = {};
+    Matrix4 nativeAttachmentHandFromFire = {};
+    LONG nativeRightHandBone = -1;
+};
+struct LeftWeaponAttachmentCandidate
+{
+    bfvr::NativeArmWeaponVisualPose pose = {};
+    Matrix4 attachmentLocal = {};
+    const void* skeleton = nullptr;
+    LONG activationEpoch = 0;
+    Matrix4 dominantHandFromFunctional = {};
+    Matrix4 nativeAttachmentHandFromFunctional = {};
+    Matrix4 soldierWorld = {};
+    std::optional<bfvr::BarGripFingerBones> barGripFingerBones;
+    bool barSupportHeld = false;
+    bool valid = false;
 };
 class NativeArmIk
 {
@@ -243,8 +291,16 @@ public:
             return true;
         }
         offHandCalibration_.ConfigureFromEnvironment(appendLog_);
+        barFingerTraceEnabled_ = log != nullptr &&
+            bfvr::IsDeepD3D8RuntimeDiagnostics(bfvr::ReadD3D8RuntimeDiagnosticLevel());
+        barFingerTraceAttempts_ = 0;
+        barFingerTraceLastAt_ = 0;
+        barSupportSampleCount_ = 0;
+        barSupportSampleLastAt_ = 0;
 
         gameImage_ = static_cast<std::byte*>(image);
+        InitializeBarGripPhaseSource();
+        WriteLog(L"BAR_FINGER_GRIP_SOURCE ready=%d.", barGripStateString_ != nullptr ? 1 : 0);
         skeletonTransformTarget_ = gameImage_ == nullptr
             ? nullptr
             : gameImage_ + kSkeletonTransformRva;
@@ -303,6 +359,20 @@ public:
                 L"Native 1P off-hand probe could not validate BF1942's BoneManager/string accessors. Left-hand discovery is disabled fail-closed; right-hand IK remains available.");
         }
 
+        referenceFrameSourceValid_ =
+            bfvr::settings::DecodeUserSettings(
+                bfvr::settings::ProcessUserSettingsRuntime().Current()).dominantHand ==
+                    bfvr::settings::DominantHand::Left &&
+            bfvr::ValidateBFSoldierReferenceFrameSource(gameImage_);
+        if (bfvr::settings::DecodeUserSettings(
+                bfvr::settings::ProcessUserSettingsRuntime().Current()).dominantHand ==
+                    bfvr::settings::DominantHand::Left)
+        {
+            WriteLog(
+                L"Experimental left runtime requested: referenceSourceSignatures=%d. Native R attachment and anatomical R/L targets remain separate; no headset validation is implied.",
+                referenceFrameSourceValid_ ? 1 : 0);
+        }
+
         const MH_STATUS createSkeletonStatus = MH_CreateHook(
             skeletonTransformTarget_,
             reinterpret_cast<LPVOID>(&NativeArmIk::SkeletonTransformHook),
@@ -334,6 +404,7 @@ public:
             return false;
         }
         attachmentHookCreated_ = true;
+        activationEpoch_ = InterlockedIncrement(&activationEpochSequence_);
         active_ = this;
         const MH_STATUS enableAttachmentStatus =
             MH_EnableHook(setRelativeBoneTransformTarget_);
@@ -436,6 +507,8 @@ public:
     }
 
 private:
+#include "client/internal/BFSoldierNativeArmHandedness.inl"
+
     static void __fastcall SkeletonTransformHook(
         void* skeleton,
         void*,
@@ -449,6 +522,7 @@ private:
         }
         InterlockedIncrement(&self->callbackEntrants_);
         pendingLocalActiveItemAttachment_ = {};
+        leftWeaponAttachmentCandidate_ = {};
         ArmIkRestore rightRestore = {};
         ArmIkRestore leftRestore = {};
         bfvr::BFSoldierVrArmFoundationRestore foundationRestore = {};
@@ -473,6 +547,17 @@ private:
                 skeleton,
                 rightFrame,
                 leftRestore);
+            // Injection variables describe dominant/support roles. The native
+            // foundation and pole solver require anatomical R/L, never roles.
+            if (rightFrame.armSettings.dominantHand ==
+                bfvr::settings::DominantHand::Left)
+            {
+                std::swap(rightRestore, leftRestore);
+                if (rightRestore.handBone < 0)
+                {
+                    rightRestore.handBone = rightFrame.nativeRightHandBone;
+                }
+            }
             self->armPole_.BeginFrame(skeleton, rightRestore.handBone,
                 rightRestore.handleIndex, leftRestore.handBone,
                 leftRestore.handleIndex, rightFrame.activeItemIndex,
@@ -484,11 +569,88 @@ private:
                 skeleton,
                 effectiveRootTransform,
                 transformLimit);
+            // Deep-only BAR support trace: reserve one eligible 100ms/600-cap
+            // sample immediately after the first native solve (before any
+            // foundation second pass) and snapshot the first-pass right endpoint
+            // and pre-finalization gun. POD locals only in SEH; no raw pointers
+            // are kept across callbacks.
+            Matrix4 barSupportTracePreGun = {};
+            Matrix4 firstPassRightFinal = {};
+            bool barSupportTraceFirstValid = false;
+            LONG barSupportTraceGeneration = 0;
+            LONG barSupportTraceEpoch = 0;
+            bool keepNativeRight = false;
+            if (self->barFingerTraceEnabled_ &&
+                _ReturnAddress() ==
+                    self->gameImage_ + kVisibleArmSkeletonCallerReturnRva &&
+                leftWeaponAttachmentCandidate_.valid &&
+                leftWeaponAttachmentCandidate_.barGripFingerBones.has_value() &&
+                rightRestore.barSupportRequested &&
+                self->ReserveBarSupportTraceSample())
+            {
+                barSupportTracePreGun =
+                    leftWeaponAttachmentCandidate_.pose.controllerGunWorld;
+                if (rightRestore.active && rightRestore.boneRecord != nullptr)
+                {
+                    barSupportTraceFirstValid = self->SafeCopyMatrix(
+                        reinterpret_cast<const Matrix4*>(
+                            rightRestore.boneRecord + kBoneFinalMatrixOffset),
+                        firstPassRightFinal);
+                }
+                barSupportTraceGeneration =
+                    leftWeaponAttachmentCandidate_.pose.controllerGeneration;
+                barSupportTraceEpoch =
+                    leftWeaponAttachmentCandidate_.activationEpoch;
+            }
             if (rightFrame.valid && rightFrame.shoulderAnchorsValid &&
                 _ReturnAddress() ==
                     self->gameImage_ +
                         kVisibleArmSkeletonCallerReturnRva)
             {
+                // R14: keep the native right wrist when the exact left-dominant
+                // BAR support is held and the first native pass already reaches
+                // the supported target; the VR shoulder foundation then need not
+                // reposition the right shoulder. The decision is independent of
+                // deep diagnostics eligibility (off/normal decide equally).
+                keepNativeRight = false;
+                const bool barSupportCandidateExact =
+                    rightRestore.active &&
+                    rightRestore.controllerGeneration == rightFrame.controllerGeneration &&
+                    rightFrame.armSettings.dominantHand == bfvr::settings::DominantHand::Left &&
+                    rightFrame.controllerGeneration > 0 &&
+                    leftWeaponAttachmentCandidate_.valid &&
+                    leftWeaponAttachmentCandidate_.barGripFingerBones.has_value() &&
+                    leftWeaponAttachmentCandidate_.barSupportHeld &&
+                    leftWeaponAttachmentCandidate_.pose.soldier == rightFrame.soldier &&
+                    leftWeaponAttachmentCandidate_.skeleton == skeleton &&
+                    leftWeaponAttachmentCandidate_.pose.activeItem == rightFrame.activeItem &&
+                    leftWeaponAttachmentCandidate_.pose.activeItemIndex == 3 &&
+                    leftWeaponAttachmentCandidate_.pose.controllerGeneration == rightFrame.controllerGeneration &&
+                    leftWeaponAttachmentCandidate_.activationEpoch > 0 &&
+                    leftWeaponAttachmentCandidate_.activationEpoch == self->activationEpoch_;
+                if (barSupportCandidateExact)
+                {
+                    Matrix4 postFirstRightFinal = {};
+                    bool postFirstRead = false;
+                    if (barSupportTraceFirstValid)
+                    {
+                        postFirstRightFinal = firstPassRightFinal;
+                        postFirstRead = true;
+                    }
+                    else if (rightRestore.boneRecord != nullptr)
+                    {
+                        postFirstRead = self->SafeCopyMatrix(
+                            reinterpret_cast<const Matrix4*>(
+                                rightRestore.boneRecord + kBoneFinalMatrixOffset),
+                            postFirstRightFinal);
+                    }
+                    if (postFirstRead &&
+                        bfvr::stereo::IsD3D8BarSupportEndpointReached(
+                            postFirstRightFinal, rightRestore.targetPosition))
+                    {
+                        keepNativeRight = true;
+                    }
+                }
                 bfvr::BFSoldierVrArmFoundationInput foundationInput = {};
                 foundationInput.skeleton = skeleton;
                 foundationInput.rightHandBone = rightRestore.handBone;
@@ -501,8 +663,11 @@ private:
                     rightFrame.shoulderAnchors;
                 foundationInput.controllerGeneration =
                     rightFrame.controllerGeneration;
-                foundationInput.rightActive = rightRestore.active;
+                foundationInput.rightActive = rightRestore.active && !keepNativeRight;
                 foundationInput.leftActive = leftRestore.active;
+                // Request the right reach margin only for the reserved deep
+                // BAR trace sample; otherwise no margin is computed or reported.
+                foundationInput.captureReachMargin = barSupportTraceEpoch != 0;
                 if (self->armFoundation_.PrepareAfterNativeTransform(
                         foundationInput,
                         self->boneResolver_,
@@ -537,6 +702,13 @@ private:
                     }
                 }
             }
+            // Actual foundation applied flags from the existing call. The second
+            // pass runs iff either arm actually triggered; track the real flag.
+            const bool foundationRight = foundationRestore.rightApplied;
+            const bool foundationLeft = foundationRestore.leftApplied;
+            const bool foundationSecondPass = foundationRight || foundationLeft;
+            const std::optional<float> barSupportTraceReachMargin =
+                foundationRestore.rightReachMargin;
             self->armPole_.CaptureSolvedEndpoints(
                 rightRestore.boneRecord, leftRestore.boneRecord);
             if (rightFrame.valid && rightRestore.active &&
@@ -556,6 +728,34 @@ private:
                     rightFrame.controllerGeneration, rightFrame.soldier);
             }
             self->CaptureInjectedMotionProbe(rightRestore);
+            // Deep-only BAR support trace: finalize the virtual right attachment
+            // exactly once (no behavior change), then observe the solved right
+            // endpoint vs the requested support target, with first-pass,
+            // foundation, and reach-stage localization.
+            self->FinalizeLeftWeaponAttachment(skeleton, leftRestore);
+            if (barSupportTraceEpoch != 0)
+            {
+                BarSupportTraceStage stage = {};
+                stage.firstPassRightFinal = firstPassRightFinal;
+                stage.firstValid = barSupportTraceFirstValid;
+                stage.foundationRight = foundationRight;
+                stage.foundationLeft = foundationLeft;
+                stage.foundationSecondPass = foundationSecondPass;
+                stage.keepNativeRight = keepNativeRight;
+                stage.reachMargin = barSupportTraceReachMargin;
+                self->ObserveBarSupportTrace(
+                    barSupportTracePreGun,
+                    leftWeaponAttachmentCandidate_.pose.controllerGunWorld,
+                    leftWeaponAttachmentCandidate_.soldierWorld,
+                    rightRestore.targetPosition,
+                    rightRestore.boneRecord,
+                    rightRestore.active,
+                    rightRestore.barSupportOffsetApplied,
+                    leftWeaponAttachmentCandidate_.valid,
+                    stage,
+                    barSupportTraceGeneration,
+                    barSupportTraceEpoch);
+            }
         }
         __finally
         {
@@ -567,7 +767,9 @@ private:
             {
                 self->CaptureNativePose(skeleton);
             }
-            self->ArmLocalActiveItemAttachmentObservation(skeleton);
+            self->ArmLocalActiveItemAttachmentObservation(
+                skeleton, rightRestore.active || leftRestore.active,
+                _ReturnAddress() == self->gameImage_ + kVisibleArmSkeletonCallerReturnRva);
             InterlockedDecrement(&self->callbackEntrants_);
         }
     }
@@ -587,15 +789,35 @@ private:
         InterlockedIncrement(&self->callbackEntrants_);
         __try
         {
-            self->ObserveActiveItemAttachment(
-                animatedBundleInterface,
-                boneIndex,
-                matrix,
-                _ReturnAddress());
-            self->originalSetRelativeBoneTransform_(
-                animatedBundleInterface,
-                boneIndex,
-                matrix);
+            const bool activeItemCall = boneIndex == 0 &&
+                _ReturnAddress() == self->gameImage_ + kActiveItemAttachmentCallerReturnRva;
+            const auto pending = pendingLocalActiveItemAttachment_;
+            const auto candidate = self->ConsumeLeftWeaponAttachment(
+                animatedBundleInterface, boneIndex, matrix, _ReturnAddress());
+            bool attached = false;
+            if (candidate.valid)
+            {
+                self->originalSetRelativeBoneTransform_(
+                    animatedBundleInterface, boneIndex, &candidate.attachmentLocal);
+                // The signature-verified original synchronously copies 16
+                // dwords. Publish only after the exact native attachment took it.
+                attached = self->PublishLeftWeaponAttachment(candidate, animatedBundleInterface);
+            }
+            else
+            {
+                self->ObserveActiveItemAttachment(
+                    animatedBundleInterface, boneIndex, matrix, _ReturnAddress());
+                self->originalSetRelativeBoneTransform_(animatedBundleInterface, boneIndex, matrix);
+            }
+            if (self->barFingerTraceEnabled_ && activeItemCall)
+            {
+                self->ObserveBarFingerLocals(pending, animatedBundleInterface, matrix,
+                    candidate.valid ? candidate.pose.controllerGeneration : 0);
+            }
+            if (activeItemCall && pending.visiblePass)
+            {
+                self->TryApplyBarFingerGrip(pending, candidate, attached);
+            }
         }
         __finally
         {
@@ -603,279 +825,10 @@ private:
         }
     }
 
-    void ObserveActiveItemAttachment(
-        void* animatedBundleInterface,
-        LONG boneIndex,
-        const Matrix4* handWorld,
-        const void* callerReturn) noexcept
-    {
-        if (gameImage_ == nullptr || animatedBundleInterface == nullptr ||
-            handWorld == nullptr || boneIndex != 0 ||
-            callerReturn !=
-                gameImage_ + kActiveItemAttachmentCallerReturnRva)
-        {
-            return;
-        }
-        const PendingLocalActiveItemAttachment pending =
-            pendingLocalActiveItemAttachment_;
-        pendingLocalActiveItemAttachment_ = {};
-        void* const soldier = pending.soldier;
-        if (soldier == nullptr || pending.handWorld != handWorld ||
-            soldier != bfvr::ReadCurrentBFSoldierVrCameraSoldier() ||
-            !IsLocalPlayerAlive())
-        {
-            return;
-        }
-        auto* const item = static_cast<std::byte*>(
-            animatedBundleInterface) - kAnimatedBundleInterfaceOffset;
-        LONG activeItemIndex = -1;
-        __try
-        {
-            activeItemIndex =
-                *reinterpret_cast<const LONG*>(
-                    static_cast<const std::byte*>(soldier) +
-                    kSoldierActiveItemIndexOffset);
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            activeItemIndex = -1;
-        }
-        bfvr::BFSoldierAttachmentPoseSample currentSample = {};
-        currentSample.skeleton = pending.skeleton;
-        currentSample.leftHandBone = pending.leftHandBone;
-        if (!SafeCopyMatrix(handWorld, currentSample.rightHandLocal))
-        {
-            InterlockedIncrement(&activeItemAlignmentFailures_);
-            return;
-        }
-        if (pending.leftHandWorld != nullptr && pending.leftHandBone >= 0)
-        {
-            currentSample.leftHandValid = SafeCopyMatrix(
-                pending.leftHandWorld,
-                currentSample.leftHandLocal);
-        }
-        const auto previousSample = attachmentPosePairer_.Advance(
-            soldier,
-            pending.skeleton,
-            animatedBundleInterface,
-            currentSample);
-
-        bool shouldCapture = false;
-        AcquireSRWLockExclusive(&activeItemAlignmentLock_);
-        if (activeItemSoldier_ != soldier ||
-            activeItemInterface_ != animatedBundleInterface)
-        {
-            activeItemSoldier_ = soldier;
-            activeItemInterface_ = animatedBundleInterface;
-            activeItem_ = item;
-            activeItemIndex_ = activeItemIndex;
-            activeItemAlignmentValid_ = false;
-            activeItemHandFromFire_ = {};
-            activeItemLeftHandFromRightHand_ = {};
-            activeItemNativeLeftHandLocal_ = {};
-            activeItemLeftHandBone_ = -1;
-            activeItemLeftSupportPoseValid_ = false;
-            InterlockedIncrement(&activeItemChanges_);
-            if (InterlockedIncrement(&loggedActiveItemChanges_) <= 8)
-            {
-                WriteLog(
-                    L"Native 1P arm observed a new game-selected active item: soldier=%p item=%p interface=%p activeItemIndex=%ld. Controller IK is withheld for one deferred native attachment pair; no shot is required.",
-                    soldier,
-                    item,
-                    animatedBundleInterface,
-                    activeItemIndex);
-            }
-        }
-        else if (!activeItemAlignmentValid_)
-        {
-            shouldCapture = previousSample.has_value();
-        }
-        ReleaseSRWLockExclusive(&activeItemAlignmentLock_);
-        if (!shouldCapture)
-        {
-            return;
-        }
-
-        const auto soldierTransform =
-            bfvr::ReadBf1942ObjectTransform(soldier);
-        if (!soldierTransform.has_value())
-        {
-            InterlockedIncrement(&activeItemAlignmentFailures_);
-            return;
-        }
-        const Matrix4 nativeHandLocal = previousSample->rightHandLocal;
-        const Matrix4 nativeHandWorld = Multiply(
-            nativeHandLocal,
-            *soldierTransform);
-        const auto nativeFireWorld =
-            bfvr::ReadBf1942ObjectTransform(item);
-        if (!nativeFireWorld.has_value() || !IsFinite(nativeHandWorld))
-        {
-            InterlockedIncrement(&activeItemAlignmentFailures_);
-            return;
-        }
-        const auto handFromFire =
-            bfvr::stereo::MakeD3D8NativeHandFromFunctionalTransform(
-                *nativeFireWorld,
-                nativeHandWorld);
-        if (!handFromFire.has_value())
-        {
-            InterlockedIncrement(&activeItemAlignmentFailures_);
-            return;
-        }
-
-        Matrix4 nativeLeftHandLocal = previousSample->leftHandLocal;
-        Matrix4 leftHandFromRightHand = {};
-        bool hasLeftSupportPose = false;
-        Matrix4 nativeLeftHandWorld = {};
-        if (previousSample->leftHandValid &&
-            previousSample->leftHandBone >= 0)
-        {
-            const auto inverseNativeHandWorld =
-                Invert(nativeHandWorld);
-            if (inverseNativeHandWorld.has_value())
-            {
-                nativeLeftHandWorld = Multiply(
-                    nativeLeftHandLocal,
-                    *soldierTransform);
-                leftHandFromRightHand = Multiply(
-                    nativeLeftHandWorld,
-                    *inverseNativeHandWorld);
-                hasLeftSupportPose =
-                    IsFinite(nativeLeftHandWorld) &&
-                    IsFinite(leftHandFromRightHand);
-            }
-            if (!hasLeftSupportPose)
-            {
-                InterlockedIncrement(&leftSupportCaptureFailures_);
-            }
-        }
-        if (hasLeftSupportPose) primarySupportPoseCache_.Resolve(
-            soldier, pending.skeleton, item, activeItemIndex,
-            leftHandFromRightHand, appendLog_);
-
-        bool published = false;
-        AcquireSRWLockExclusive(&activeItemAlignmentLock_);
-        if (activeItemSoldier_ == soldier &&
-            activeItemInterface_ == animatedBundleInterface &&
-            activeItem_ == item && !activeItemAlignmentValid_)
-        {
-            activeItemHandFromFire_ = *handFromFire;
-            activeItemAlignmentValid_ = true;
-            if (hasLeftSupportPose)
-            {
-                activeItemLeftHandFromRightHand_ = leftHandFromRightHand;
-                activeItemNativeLeftHandLocal_ = nativeLeftHandLocal;
-                activeItemLeftHandBone_ =
-                    static_cast<LONG>(previousSample->leftHandBone);
-                activeItemLeftSupportPoseValid_ = true;
-            }
-            published = true;
-        }
-        ReleaseSRWLockExclusive(&activeItemAlignmentLock_);
-        if (published)
-        {
-            InterlockedIncrement(&activeItemAlignments_);
-            WriteLog(
-                L"Native 1P arm adopted the selected item's authored hand-from-functional rotation: soldier=%p item=%p nativeHand=(%.4f,%.4f,%.4f) nativeFunctional=(%.4f,%.4f,%.4f). The same relation supports direct primary aim or inverse non-primary anatomical grip ownership.",
-                soldier,
-                item,
-                nativeHandWorld.values[3][0],
-                nativeHandWorld.values[3][1],
-                nativeHandWorld.values[3][2],
-                nativeFireWorld->values[3][0],
-                nativeFireWorld->values[3][1],
-                nativeFireWorld->values[3][2]);
-            if (hasLeftSupportPose)
-            {
-                const float supportSpan = std::sqrt(DistanceSquared(
-                    {nativeHandWorld.values[3][0],
-                     nativeHandWorld.values[3][1],
-                     nativeHandWorld.values[3][2]},
-                    {nativeLeftHandWorld.values[3][0],
-                     nativeLeftHandWorld.values[3][1],
-                     nativeLeftHandWorld.values[3][2]}));
-                InterlockedIncrement(&leftSupportCaptures_);
-                WriteLog(
-                    L"Native 1P off-hand probe captured the matched attachment-update native left-to-right-hand relation without applying it: soldier=%p item=%p activeItemIndex=%ld leftBone=%ld nativeLeft=(%.4f,%.4f,%.4f) handSpan=%.4f. Primary-slot visual support may preserve this relation; close sidearms use a user-captured cup because BF1942's native left pose is not assumed to be a grip.",
-                    soldier,
-                    item,
-                    activeItemIndex,
-                    static_cast<LONG>(previousSample->leftHandBone),
-                    nativeLeftHandWorld.values[3][0],
-                    nativeLeftHandWorld.values[3][1],
-                    nativeLeftHandWorld.values[3][2],
-                    supportSpan);
-            }
-        }
-    }
-
-    void ArmLocalActiveItemAttachmentObservation(void* skeleton) noexcept
-    {
-        pendingLocalActiveItemAttachment_ = {};
-        void* const soldier = bfvr::ReadCurrentBFSoldierVrCameraSoldier();
-        if (skeleton == nullptr || soldier == nullptr || !IsLocalPlayerAlive())
-        {
-            return;
-        }
-        __try
-        {
-            const auto* const soldierBytes =
-                static_cast<const std::byte*>(soldier);
-            if (soldierBytes[kSoldierFirstPersonStateOffset] == std::byte{0} ||
-                *reinterpret_cast<void* const*>(
-                    soldierBytes + kSoldierAnimationSkeletonOffset) !=
-                    skeleton)
-            {
-                return;
-            }
-            const void* const soldierTemplate =
-                *reinterpret_cast<void* const*>(
-                    soldierBytes + kSoldierTemplateOffset);
-            if (soldierTemplate == nullptr)
-            {
-                return;
-            }
-            const LONG handBone = *reinterpret_cast<const LONG*>(
-                static_cast<const std::byte*>(soldierTemplate) +
-                kTemplateRightHandBoneOffset);
-            const LONG boneCount = *reinterpret_cast<const LONG*>(
-                static_cast<const std::byte*>(skeleton) +
-                kSkeletonBoneCountOffset);
-            std::byte* const boneRecords =
-                *reinterpret_cast<std::byte* const*>(
-                    static_cast<const std::byte*>(skeleton) +
-                    kSkeletonBoneRecordsOffset);
-            if (handBone < 0 || handBone >= boneCount ||
-                handBone >= static_cast<LONG>(kMaximumBones) ||
-                boneRecords == nullptr)
-            {
-                return;
-            }
-            const LONG leftHandBone = ResolveLeftHandBone(skeleton);
-            const Matrix4* const leftHandWorld =
-                leftHandBone >= 0 && leftHandBone < boneCount &&
-                leftHandBone != handBone
-                ? reinterpret_cast<const Matrix4*>(
-                      boneRecords +
-                      static_cast<std::size_t>(leftHandBone) *
-                          kBoneRecordStride +
-                      kBoneFinalMatrixOffset)
-                : nullptr;
-            pendingLocalActiveItemAttachment_ = {
-                soldier, skeleton,
-                reinterpret_cast<const Matrix4*>(
-                    boneRecords +
-                    static_cast<std::size_t>(handBone) * kBoneRecordStride +
-                    kBoneFinalMatrixOffset),
-                leftHandWorld,
-                leftHandWorld == nullptr ? -1 : leftHandBone};
-        }
-        __except (EXCEPTION_EXECUTE_HANDLER)
-        {
-            pendingLocalActiveItemAttachment_ = {};
-        }
-    }
+#include "client/internal/BFSoldierNativeArmAttachment.inl"
+#include "client/internal/BFSoldierBarFingerTrace.inl"
+#include "client/internal/BFSoldierBarSupportTrace.inl"
+#include "client/internal/BFSoldierBarFingerGrip.inl"
 
     LONG ResolveLeftHandBone(void* skeleton) noexcept
     {
@@ -996,6 +949,16 @@ private:
         bool observedBodyYawValid = false;
         float presentationYawRadians = 0.0F;
         bool presentationYawValid = false;
+        const auto armSettings = bfvr::settings::DecodeUserSettings(
+            bfvr::settings::ProcessUserSettingsRuntime().Current());
+        const bool leftDominant = armSettings.dominantHand ==
+            bfvr::settings::DominantHand::Left;
+        const auto dominantController = bfvr::stereo::DominantHandIndex(leftDominant);
+        const auto supportController = bfvr::stereo::SupportHandIndex(leftDominant);
+        if (leftDominant)
+        {
+            bfvr::ClearWeaponViewOffset();
+        }
         if (!ReadCurrentArmControllerSample(
                 soldier,
                 sample,
@@ -1006,8 +969,8 @@ private:
                 observedBodyYawValid,
                 presentationYawRadians,
                 presentationYawValid) ||
-            !IsTrackedGrip(sample.hands[kRightControllerHand]) ||
-            !IsTrackedAim(sample.hands[kRightControllerHand]))
+            !IsTrackedGrip(sample.hands[dominantController]) ||
+            !IsTrackedAim(sample.hands[dominantController]))
         {
             ResetLifetimeBinding();
             bfvr::ClearWeaponViewOffset();
@@ -1016,27 +979,24 @@ private:
         }
         const bfvr::stereo::Pose currentGripPose = {
             {
-                sample.hands[kRightControllerHand].gripPose.positionX,
-                sample.hands[kRightControllerHand].gripPose.positionY,
-                sample.hands[kRightControllerHand].gripPose.positionZ},
+                sample.hands[dominantController].gripPose.positionX,
+                sample.hands[dominantController].gripPose.positionY,
+                sample.hands[dominantController].gripPose.positionZ},
             {
-                sample.hands[kRightControllerHand].gripPose.orientationX,
-                sample.hands[kRightControllerHand].gripPose.orientationY,
-                    sample.hands[kRightControllerHand].gripPose.orientationZ,
-                    sample.hands[kRightControllerHand].gripPose.orientationW}};
-        const bfvr::settings::UserSettingsValues armSettings =
-            bfvr::settings::DecodeUserSettings(
-                bfvr::settings::ProcessUserSettingsRuntime().Current());
+                sample.hands[dominantController].gripPose.orientationX,
+                sample.hands[dominantController].gripPose.orientationY,
+                    sample.hands[dominantController].gripPose.orientationZ,
+                    sample.hands[dominantController].gripPose.orientationW}};
         const bfvr::stereo::Pose currentAimPose = {
             {
-                sample.hands[kRightControllerHand].aimPose.positionX,
-                sample.hands[kRightControllerHand].aimPose.positionY,
-                sample.hands[kRightControllerHand].aimPose.positionZ},
+                sample.hands[dominantController].aimPose.positionX,
+                sample.hands[dominantController].aimPose.positionY,
+                sample.hands[dominantController].aimPose.positionZ},
             {
-                sample.hands[kRightControllerHand].aimPose.orientationX,
-                sample.hands[kRightControllerHand].aimPose.orientationY,
-                sample.hands[kRightControllerHand].aimPose.orientationZ,
-                sample.hands[kRightControllerHand].aimPose.orientationW}};
+                sample.hands[dominantController].aimPose.orientationX,
+                sample.hands[dominantController].aimPose.orientationY,
+                sample.hands[dominantController].aimPose.orientationZ,
+                sample.hands[dominantController].aimPose.orientationW}};
         // OpenXR grip is the physical hold point; aim is the runtime-defined
         // pointing direction. Keep those roles explicit instead of capturing
         // an arbitrary stock-hand angle at spawn.
@@ -1074,9 +1034,19 @@ private:
             {
                 return false;
             }
-            const LONG handBone = *reinterpret_cast<const LONG*>(
+            const LONG nativeRightHandBone = *reinterpret_cast<const LONG*>(
                 static_cast<const std::byte*>(soldierTemplate) +
                 kTemplateRightHandBoneOffset);
+            ActiveItemAlignmentSnapshot leftAlignment = {};
+            if (leftDominant &&
+                !ReadRoleAlignment(soldier, skeleton, true, leftAlignment))
+            {
+                ResetLifetimeBinding();
+                ResetOffHandSupportBinding();
+                return false;
+            }
+            const LONG handBone = leftDominant
+                ? ResolveLeftHandBone(skeleton) : nativeRightHandBone;
             const LONG boneCount = *reinterpret_cast<const LONG*>(
                 static_cast<const std::byte*>(skeleton) + kSkeletonBoneCountOffset);
             std::byte* const boneRecords = *reinterpret_cast<std::byte* const*>(
@@ -1090,6 +1060,19 @@ private:
             }
             std::byte* const boneRecord = boneRecords +
                 static_cast<std::size_t>(handBone) * kBoneRecordStride;
+            if (leftDominant &&
+                (leftAlignment.nativeRightHandBone != nativeRightHandBone ||
+                 nativeRightHandBone < 0 || nativeRightHandBone >= boneCount ||
+                 *reinterpret_cast<const LONG*>(boneRecords +
+                     static_cast<std::size_t>(nativeRightHandBone) * kBoneRecordStride +
+                     kBoneIkHandleIndexOffset) != -1))
+            {
+                // The native attachment hand may still belong to a vehicle or
+                // mod-authored IK target even while the L hand is unclaimed.
+                ResetLifetimeBinding();
+                ResetOffHandSupportBinding();
+                return false;
+            }
             const LONG priorHandleIndex = *reinterpret_cast<const LONG*>(
                 boneRecord + kBoneIkHandleIndexOffset);
             if (priorHandleIndex != -1)
@@ -1106,12 +1089,13 @@ private:
             }
 
             if (!hasObservedNativePose_ || observedSoldier_ != soldier ||
-                observedSkeleton_ != skeleton || observedHandBone_ != handBone)
+                observedSkeleton_ != skeleton || observedHandBone_ != nativeRightHandBone)
             {
                 ResetLifetimeBinding();
                 return false;
             }
-            const Matrix4 nativeHand = observedNativeHand_;
+            const Matrix4 nativeHand = leftDominant
+                ? leftAlignment.nativeDominantHandLocal : observedNativeHand_;
             const Matrix4 nativeTarget = nativeHand;
             const auto soldierTransform =
                 std::optional<Matrix4>(sameCallbackSoldierTransform);
@@ -1266,9 +1250,13 @@ private:
             const auto calibratedWrist =
                 bfvr::stereo::ApplyArmVrHandPositionCalibration(
                     visualWristPosition,
-                    {armSettings.rightHandPositionXCentimeters,
-                     armSettings.rightHandPositionYCentimeters,
-                     armSettings.rightHandPositionZCentimeters});
+                    leftDominant
+                        ? std::array<std::int32_t, 3>{armSettings.leftHandPositionXCentimeters,
+                            armSettings.leftHandPositionYCentimeters,
+                            armSettings.leftHandPositionZCentimeters}
+                        : std::array<std::int32_t, 3>{armSettings.rightHandPositionXCentimeters,
+                            armSettings.rightHandPositionYCentimeters,
+                            armSettings.rightHandPositionZCentimeters});
             if (calibratedWrist.has_value())
             {
                 visualWristPosition = *calibratedWrist;
@@ -1293,7 +1281,11 @@ private:
                 *soldierTransform);
             const Matrix4 controllerGripWorld = Multiply(*grip, *soldierTransform);
             ActiveItemAlignmentSnapshot alignment = {};
-            if (!ReadActiveItemAlignment(soldier, alignment))
+            if (leftDominant)
+            {
+                alignment = leftAlignment;
+            }
+            else if (!ReadActiveItemAlignment(soldier, alignment))
             {
                 // Alignment warm-up affects only the anatomical hand/visual
                 // item. Keep publishing direct OpenXR gun aim so an immediate
@@ -1338,9 +1330,24 @@ private:
             controllerGunWorld = rightHandPose->functionalWorld;
             auto correctedHandWorld =
                 std::optional<Matrix4>(rightHandPose->handWorld);
+            if (leftDominant && !PlaceLeftDominantWrist(
+                    controllerGunWorld, correctedHandWorld, visualWristPosition,
+                    *soldierTransform, alignment.handFromFire,
+                    alignment.nativeAttachmentHandFromFire))
+            {
+                ResetLifetimeBinding();
+                return false;
+            }
+            if (leftDominant)
+            {
+                frame.calibratedSupportWristLocal = ReadLeftRuntimeSupportWrist(
+                    soldier, skeleton, alignment.leftHandBone,
+                    sample.hands[supportController], stanceTranslation, armSettings);
+            }
             if (alignment.leftSupportPoseValid &&
                 alignment.activeItemIndex == 3 &&
-                IsTrackedGrip(sample.hands[kLeftControllerHand]))
+                (!leftDominant || frame.calibratedSupportWristLocal.has_value()) &&
+                IsTrackedGrip(sample.hands[supportController]))
             {
                 const bool nativeLeftTargetActive =
                     alignment.leftHandBone < 0 ||
@@ -1360,7 +1367,7 @@ private:
                 input.sessionFocused = sample.sessionFocused;
                 input.leftGripTracked = true;
                 input.leftSqueezeActive =
-                    (sample.hands[kLeftControllerHand].flags &
+                    (sample.hands[supportController].flags &
                      bfvr::shared::
                          kControllerHandFlagSqueezeActive) != 0;
                 input.nativeLeftHandTargetActive =
@@ -1368,12 +1375,23 @@ private:
                 input.mode =
                     bfvr::BFSoldierOffHandSupportMode::
                         AuthoredHandSpan;
-                input.leftHand = sample.hands[kLeftControllerHand];
+                input.leftHand = sample.hands[supportController];
                 input.soldierWorld = *soldierTransform;
                 input.controllerGunWorld = controllerGunWorld;
+                if (leftDominant)
+                {
+                    // Steering's fixed pivot is its input origin. The left
+                    // functional root includes a bind lever; pivot at the
+                    // calibrated anatomical wrist, then recover the full gun
+                    // origin after steering instead of rotating about that root.
+                    for (std::size_t axis = 0; axis < 3; ++axis)
+                        input.controllerGunWorld.values[3][axis] =
+                            correctedHandWorld->values[3][axis];
+                }
                 input.controllerRightHandWorld =
                     *correctedHandWorld;
-                input.leftHandFromRightHand = offHandCalibration_.Resolve(
+                input.leftHandFromRightHand = leftDominant
+                    ? alignment.leftHandFromRightHand : offHandCalibration_.Resolve(
                     soldier, skeleton, alignment.activeItem,
                     alignment.activeItemIndex,
                     alignment.leftHandFromRightHand);
@@ -1385,10 +1403,15 @@ private:
                         kUnrestrictedOffHandWeaponSwingRadians;
                 input.worldUnitsPerMetre =
                     kBf1942WorldUnitsPerMeter;
+                input.controllerGeneration = generation;
+                input.timeSeconds = static_cast<double>(sample.predictedDisplayTime) * 1.0e-9;
+                input.physicalWeaponHand = dominantController;
+                input.calibratedSupportWristLocal = frame.calibratedSupportWristLocal;
+                bool supportSteeringHeld = false;
                 const auto steering =
                     bfvr::TryComputeBFSoldierOffHandWeaponSteering(
                         offHandSupportBinding_,
-                        input);
+                        input, supportSteeringHeld);
                 if (steering.has_value())
                 {
                     const auto steeredHand =
@@ -1401,16 +1424,17 @@ private:
                         controllerGunWorld = steering->gunWorld;
                         correctedHandWorld = steeredHand;
                         InterlockedIncrement(&primarySteeredFrames_);
-                        if (loggedPrimarySteeringBindingId_ !=
+                        if (supportSteeringHeld && loggedPrimarySteeringBindingId_ !=
                             input.bindingId)
                         {
                             loggedPrimarySteeringBindingId_ =
                                 input.bindingId;
                             WriteLog(
-                                L"Native 1P two-hand primary steering active: soldier=%p item=%p activeItemIndex=%ld requested=%.2f deg applied=%.2f deg fullDirectionalRange=1. The right grip remains the fixed pivot; no scale is applied; this exact gun basis feeds right-hand IK, weapon presentation, and WeaponFire_Core. Sidearm support remains visual-only.",
+                                L"Native 1P two-hand primary steering active: soldier=%p item=%p activeItemIndex=%ld dominantHand=%ls requested=%.2f deg applied=%.2f deg. The dominant grip is the pivot.",
                                 soldier,
                                 alignment.activeItem,
                                 alignment.activeItemIndex,
+                                leftDominant ? L"left (relative)" : L"right",
                                 steering->requestedSwingRadians *
                                     180.0F /
                                     3.14159265358979323846F,
@@ -1486,6 +1510,59 @@ private:
             target.values[3][3] = 1.0F;
             const Matrix4 nativeTargetWorld = Multiply(nativeTarget, *soldierTransform);
             const Matrix4 targetWorld = Multiply(target, *soldierTransform);
+            LeftWeaponAttachmentCandidate leftCandidate = {};
+            if (leftDominant)
+            {
+                // Position calibration owns the anatomical wrist. Recover the
+                // complete functional pose from that wrist, then independently
+                // solve the engine's virtual R attachment (not its R arm).
+                const auto calibrated = bfvr::stereo::MakeD3D8CalibratedNativeHandWeaponPose(
+                    targetWorld, alignment.handFromFire,
+                    alignment.nativeAttachmentHandFromFire,
+                    *soldierTransform, visualWristPosition);
+                if (!calibrated.has_value())
+                {
+                    ResetLifetimeBinding();
+                    return false;
+                }
+                const auto neighborhood = bfvr::stereo::MeasureD3D8NativeArmFireAnchorDistances(
+                    calibrated->functionalWorld, calibrated->handWorld,
+                    Multiply(calibrated->attachmentLocal, *soldierTransform));
+                if (!neighborhood.has_value() ||
+                    !bfvr::stereo::IsD3D8NativeArmFireAnchorWithinPolicy(*neighborhood, true))
+                {
+                    ResetLifetimeBinding();
+                    return false;
+                }
+                controllerGunWorld = calibrated->functionalWorld;
+                leftCandidate.attachmentLocal = calibrated->attachmentLocal;
+                leftCandidate.pose.nativeHandWorld = nativeTargetWorld;
+                leftCandidate.pose.targetHandWorld = targetWorld;
+                leftCandidate.pose.controllerGunWorld = controllerGunWorld;
+                leftCandidate.pose.controllerAimPointerWorld = controllerAimPointerWorld;
+                leftCandidate.pose.soldier = soldier;
+                leftCandidate.pose.activeItem = alignment.activeItem;
+                leftCandidate.pose.activeItemIndex = alignment.activeItemIndex;
+                leftCandidate.pose.controllerGeneration = generation;
+                leftCandidate.pose.physicalWeaponHand = 0;
+                bfvr::TrackedScopeAimSample scopeSource = {};
+                if (bfvr::ReadFreshTrackedScopeAim(
+                        soldier, scopeSource, kControllerSampleMaximumAgeMs) &&
+                    scopeSource.controllerGeneration == generation)
+                {
+                    leftCandidate.pose.scopeTrackedGunWorld = scopeSource.controllerGunWorld;
+                    leftCandidate.pose.scopeTrackedGunValid = true;
+                }
+                leftCandidate.skeleton = skeleton;
+                leftCandidate.activationEpoch = activationEpoch_;
+                leftCandidate.dominantHandFromFunctional = alignment.handFromFire;
+                leftCandidate.nativeAttachmentHandFromFunctional =
+                    alignment.nativeAttachmentHandFromFire;
+                leftCandidate.soldierWorld = *soldierTransform;
+                if (barGripStateString_ != nullptr && alignment.referenceFrames)
+                    leftCandidate.barGripFingerBones = alignment.referenceFrames->barGripFingerBones;
+                leftCandidate.valid = true;
+            }
             const auto inverseNativeTargetWorld = Invert(nativeTargetWorld);
             if (!IsFinite(controllerGunWorld) ||
                 !IsFinite(controllerAimPointerWorld) || !IsFinite(target) ||
@@ -1592,7 +1669,13 @@ private:
                 restore.captureMotionProbe = true;
             }
             restore.active = true;
-            bfvr::PublishNativeArmWeaponVisualPose(
+            if (leftDominant)
+            {
+                leftWeaponAttachmentCandidate_ = leftCandidate;
+            }
+            else
+            {
+                bfvr::PublishNativeArmWeaponVisualPose(
                 worldAttachment,
                 worldAttachment,
                 nativeTargetWorld,
@@ -1601,6 +1684,7 @@ private:
                 controllerAimPointerWorld,
                 soldier, alignment.activeItem,
                 alignment.activeItemIndex, generation);
+            }
             frame.soldier = soldier;
             frame.activeItem = alignment.activeItem;
             frame.controllerRightHandWorld = targetWorld;
@@ -1618,6 +1702,7 @@ private:
             frame.presentationYawRadians = presentationYawRadians;
             frame.presentationYawValid = presentationYawValid;
             frame.activeItemIndex = alignment.activeItemIndex;
+            frame.nativeRightHandBone = nativeRightHandBone;
             frame.valid = true;
             InterlockedIncrement(&injectedFrames_);
             return true;
@@ -1675,6 +1760,17 @@ private:
         bool observedBodyYawValid = false;
         float presentationYawRadians = 0.0F;
         bool presentationYawValid = false;
+        const bool leftDominant = rightFrame.valid
+            ? rightFrame.armSettings.dominantHand == bfvr::settings::DominantHand::Left
+            : bfvr::settings::DecodeUserSettings(
+                bfvr::settings::ProcessUserSettingsRuntime().Current()).dominantHand ==
+                    bfvr::settings::DominantHand::Left;
+        const auto supportController = bfvr::stereo::SupportHandIndex(leftDominant);
+        if (leftDominant && !rightFrame.valid)
+        {
+            ResetOffHandSupportBinding();
+            return false;
+        }
         if (!ReadCurrentArmControllerSample(
                 soldier,
                 sample,
@@ -1685,7 +1781,7 @@ private:
                 observedBodyYawValid,
                 presentationYawRadians,
                 presentationYawValid) ||
-            !IsTrackedGrip(sample.hands[kLeftControllerHand]))
+            !IsTrackedGrip(sample.hands[supportController]))
         {
             leftGripRotationBinding_.ResetTransient();
             ResetOffHandSupportBinding();
@@ -1693,13 +1789,16 @@ private:
             return false;
         }
 
-        const LONG leftHandBone =
-            ResolveLeftHandBone(skeleton);
         ActiveItemAlignmentSnapshot alignment = {};
-        if (leftHandBone < 0 ||
-            !ReadActiveItemAlignment(soldier, alignment) ||
-            !alignment.leftSupportPoseValid ||
-            alignment.leftHandBone != leftHandBone)
+        if (!ReadRoleAlignment(soldier, skeleton, leftDominant, alignment) ||
+            !alignment.leftSupportPoseValid)
+        {
+            ResetOffHandSupportBinding();
+            return false;
+        }
+        const LONG leftHandBone = leftDominant
+            ? alignment.nativeRightHandBone : ResolveLeftHandBone(skeleton);
+        if (leftHandBone < 0 || alignment.leftHandBone != leftHandBone)
         {
             ResetOffHandSupportBinding();
             return false;
@@ -1716,6 +1815,10 @@ private:
             rightFrame.controllerGeneration != generation)
         {
             ResetOffHandSupportBinding();
+            if (leftDominant)
+            {
+                return false;
+            }
         }
 
         __try
@@ -1784,7 +1887,7 @@ private:
             }
             const auto leftGrip =
                 bfvr::MakeBFSoldierTrackedHandPose(
-                    sample.hands[kLeftControllerHand],
+                    sample.hands[supportController],
                     IdentityMatrix(),
                     kTrackingToSkeletonPositionOffset,
                     stanceTranslation,
@@ -1813,21 +1916,32 @@ private:
             target.values[3][1] = leftGrip->local.values[3][1];
             target.values[3][2] = leftGrip->local.values[3][2];
             target.values[3][3] = 1.0F;
-            const auto leftWristOffset =
+            if (leftDominant)
+            {
+                if (!rightFrame.calibratedSupportWristLocal.has_value())
+                {
+                    ResetOffHandSupportBinding();
+                    return false;
+                }
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                {
+                    target.values[3][axis] = (*rightFrame.calibratedSupportWristLocal)[axis];
+                }
+            }
+            else if (const auto leftWristOffset =
                 leftWristPositionBinding_.Update(
                     soldier,
                     skeleton,
                     leftHandBone,
                     {
-                        sample.hands[kLeftControllerHand]
+                        sample.hands[supportController]
                             .gripPose.orientationX,
-                        sample.hands[kLeftControllerHand]
+                        sample.hands[supportController]
                             .gripPose.orientationY,
-                        sample.hands[kLeftControllerHand]
+                        sample.hands[supportController]
                             .gripPose.orientationZ,
-                        sample.hands[kLeftControllerHand]
-                            .gripPose.orientationW});
-            if (leftWristOffset.has_value())
+                        sample.hands[supportController]
+                             .gripPose.orientationW}); leftWristOffset.has_value())
             {
                 target.values[3][0] += (*leftWristOffset)[0];
                 target.values[3][1] += (*leftWristOffset)[1];
@@ -1849,13 +1963,13 @@ private:
                         sample.predictedDisplayTime) *
                     1.0e-9;
                 supportInput.squeezeValue =
-                    sample.hands[kLeftControllerHand]
+                    sample.hands[supportController]
                         .squeezeValue;
                 supportInput.sessionFocused =
                     sample.sessionFocused;
                 supportInput.leftGripTracked = true;
                 supportInput.leftSqueezeActive =
-                    (sample.hands[kLeftControllerHand].flags &
+                    (sample.hands[supportController].flags &
                      bfvr::shared::
                          kControllerHandFlagSqueezeActive) != 0;
                 supportInput.toggleGripStyle =
@@ -1871,7 +1985,8 @@ private:
                           AuthoredHandSpan
                     : bfvr::BFSoldierOffHandSupportMode::
                           Disabled;
-                supportInput.leftHandFromRightHand = offHandCalibration_.Resolve(
+                supportInput.leftHandFromRightHand = leftDominant
+                    ? leftHandFromRightHand : offHandCalibration_.Resolve(
                     soldier, skeleton, activeItem, activeItemIndex,
                     leftHandFromRightHand);
                 supportInput.controllerRightHandWorld =
@@ -1886,12 +2001,12 @@ private:
                 bfvr::PublishCurrentOffHandSupportState(
                     supportInput.bindingId,
                     support.supported);
-                offHandCalibration_.UpdateCapture({
+                if (!leftDominant) offHandCalibration_.UpdateCapture({
                     soldier, skeleton, activeItem, activeItemIndex,
-                    (sample.hands[kLeftControllerHand].buttons &
+                    (sample.hands[supportController].buttons &
                      bfvr::shared::kControllerHandButtonThumbstick) != 0,
-                    IsTrackedGrip(sample.hands[kLeftControllerHand]),
-                    sample.hands[kLeftControllerHand].squeezeValue >= 0.45F,
+                    IsTrackedGrip(sample.hands[supportController]),
+                    sample.hands[supportController].squeezeValue >= 0.45F,
                     support.supported, target,
                     rightFrame.controllerRightHandWorld,
                     rightFrame.inverseSoldierWorld,
@@ -1931,10 +2046,49 @@ private:
                 if (support.supported)
                 {
                     target = support.targetLocal;
+                    const auto& visualCandidate = leftWeaponAttachmentCandidate_;
+                    if (leftDominant && barFingerTraceEnabled_ &&
+                        visualCandidate.valid &&
+                        visualCandidate.pose.soldier == soldier &&
+                        visualCandidate.skeleton == skeleton &&
+                        visualCandidate.pose.activeItem == activeItem &&
+                        visualCandidate.pose.activeItemIndex == 3 &&
+                        visualCandidate.pose.controllerGeneration == generation &&
+                        visualCandidate.activationEpoch == activationEpoch_ &&
+                        visualCandidate.barGripFingerBones)
+                    {
+                        restore.barSupportRequested = true;
+                    }
+                    if (leftDominant && activeItemIndex == 3 &&
+                        visualCandidate.valid &&
+                        visualCandidate.pose.soldier == soldier &&
+                        visualCandidate.skeleton == skeleton &&
+                        visualCandidate.pose.activeItem == activeItem &&
+                        visualCandidate.pose.activeItemIndex == activeItemIndex &&
+                        visualCandidate.pose.controllerGeneration == generation &&
+                        visualCandidate.activationEpoch == activationEpoch_ &&
+                        alignment.referenceSkeleton == skeleton &&
+                        alignment.referenceFrames &&
+                        alignment.referenceFrames->palmLocalZ &&
+                        alignment.referenceFrames->barGripFingerBones)
+                    {
+                        const auto visualTarget =
+                            bfvr::stereo::ApplyD3D8BarSupportVisualOffset(
+                                target,
+                                visualCandidate.pose.controllerGunWorld,
+                                rightFrame.inverseSoldierWorld);
+                        // Preserve authored acquisition/steering anchor; shift IK target only.
+                        if (visualTarget)
+                        {
+                            target = *visualTarget;
+                            if (barFingerTraceEnabled_)
+                                restore.barSupportOffsetApplied = true;
+                        }
+                    }
                     supportedByItem = true;
                 }
             }
-            if (!supportedByItem)
+            if (!supportedByItem && !leftDominant)
             {
                 const std::array<float, 3> position = {
                     target.values[3][0],
@@ -2057,7 +2211,13 @@ private:
             restore.handBone = leftHandBone;
             restore.handleIndex = activeHandleIndex;
             restore.controllerGeneration = generation;
+            if (leftDominant)
+            {
+                restore.targetPosition = targetPosition;
+            }
             restore.active = true;
+            if (leftDominant && supportedByItem && leftWeaponAttachmentCandidate_.valid)
+                leftWeaponAttachmentCandidate_.barSupportHeld = true;
             if (loggedFreeLeftSoldier_ != soldier ||
                 loggedFreeLeftSkeleton_ != skeleton ||
                 loggedFreeLeftBone_ != leftHandBone)
@@ -2161,6 +2321,10 @@ private:
         if (valid)
         {
             result.handFromFire = activeItemHandFromFire_;
+            result.referenceFrames = activeItemReferenceFrames_;
+            result.referenceSkeleton = activeItemReferenceSkeleton_;
+            result.nativeRightHandLocal = activeItemNativeRightHandLocal_;
+            result.nativeRightHandBone = activeItemNativeRightHandBone_;
             result.activeItem = activeItem_;
             result.activeItemIndex = activeItemIndex_;
             result.leftHandBone = activeItemLeftHandBone_;
@@ -2200,8 +2364,12 @@ private:
         activeItemLeftHandBone_ = -1;
         activeItemAlignmentValid_ = false;
         activeItemLeftSupportPoseValid_ = false;
+        activeItemReferenceFrames_.reset();
+        activeItemReferenceSkeleton_ = nullptr;
+        activeItemNativeRightHandLocal_ = {};
+        activeItemNativeRightHandBone_ = -1;
         ReleaseSRWLockExclusive(&activeItemAlignmentLock_);
-        attachmentPosePairer_.Reset();
+        ResetAttachmentPosePairer();
     }
 
     void Restore(const ArmIkRestore& restore) noexcept
@@ -2423,6 +2591,9 @@ private:
 
     void Reset() noexcept
     {
+        pendingLocalActiveItemAttachment_ = {};
+        leftWeaponAttachmentCandidate_ = {};
+        activationEpoch_ = 0;
         if (active_ == this)
         {
             active_ = nullptr;
@@ -2433,6 +2604,7 @@ private:
         skeletonHookCreated_ = false;
         attachmentHookCreated_ = false;
         gameImage_ = nullptr;
+        referenceFrameSourceValid_ = false;
         skeletonTransformTarget_ = nullptr;
         applyIkTarget_ = nullptr;
         setRelativeBoneTransformTarget_ = nullptr;
@@ -2476,8 +2648,11 @@ private:
     }
 
     static NativeArmIk* active_;
+    static volatile LONG activationEpochSequence_;
+    LONG activationEpoch_ = 0;
     static thread_local PendingLocalActiveItemAttachment
         pendingLocalActiveItemAttachment_;
+    static thread_local LeftWeaponAttachmentCandidate leftWeaponAttachmentCandidate_;
     std::byte* gameImage_ = nullptr;
     void* skeletonTransformTarget_ = nullptr;
     void* applyIkTarget_ = nullptr;
@@ -2535,9 +2710,24 @@ private:
     bool skeletonHookEnabled_ = false;
     bool attachmentHookEnabled_ = false;
     bool enabled_ = false;
+    bool referenceFrameSourceValid_ = false;
+    bool barFingerTraceEnabled_ = false;
+    SRWLOCK barFingerTraceLock_ = SRWLOCK_INIT;
+    DWORD barFingerTraceLastAt_ = 0;
+    unsigned barFingerTraceAttempts_ = 0;
+    DWORD barSupportSampleLastAt_ = 0;
+    unsigned barSupportSampleCount_ = 0;
+    using BarGripStateStringFn = const char*(__thiscall*)(const void*);
+    BarGripStateStringFn barGripStateString_ = nullptr;
+    volatile LONG barGripReported_ = 0;
     bool hasCalibration_ = false;
     SRWLOCK activeItemAlignmentLock_ = SRWLOCK_INIT;
     Matrix4 activeItemHandFromFire_ = {};
+    std::optional<bfvr::BFSoldierReferenceFrames> activeItemReferenceFrames_;
+    const void* activeItemReferenceSkeleton_ = nullptr;
+    Matrix4 activeItemNativeRightHandLocal_ = {};
+    LONG activeItemNativeRightHandBone_ = -1;
+    SRWLOCK attachmentPosePairerLock_ = SRWLOCK_INIT;
     Matrix4 activeItemLeftHandFromRightHand_ = {};
     Matrix4 activeItemNativeLeftHandLocal_ = {};
     const void* activeItemSoldier_ = nullptr;
@@ -2585,6 +2775,8 @@ private:
 NativeArmIk* NativeArmIk::active_ = nullptr;
 thread_local PendingLocalActiveItemAttachment
     NativeArmIk::pendingLocalActiveItemAttachment_ = {};
+thread_local LeftWeaponAttachmentCandidate NativeArmIk::leftWeaponAttachmentCandidate_ = {};
+volatile LONG NativeArmIk::activationEpochSequence_ = 0;
 NativeArmIk g_nativeArmIk = {};
 
 } // namespace

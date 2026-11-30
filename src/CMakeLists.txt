@@ -246,6 +246,7 @@ add_library(BFVRClient SHARED
   client/D3D8RuntimeDiagnostics.cpp
   client/D3D8RuntimeRedirect.cpp
   client/BFSoldierBoneResolver.cpp
+  client/BFSoldierReferenceFrames.cpp
   client/DSoundListenerProbe.cpp
   client/VrListenerBasis.cpp
   client/PlayerInputProbe.cpp
@@ -315,6 +316,7 @@ add_library(BFVRStereoMath STATIC
   stereo/SurfaceVehicleDriveMath.cpp
   stereo/WeaponMotionPolicy.cpp
   stereo/WeaponFireAimMath.cpp
+  stereo/NativeHandRetargetMath.cpp
   stereo/StereoMath.cpp
   stereo/TreeAngleSlicePolicy.cpp
   stereo/UiPointerMath.cpp
@@ -407,6 +409,32 @@ add_executable(BFVRProjectedShadowTextureTransformTests
 add_executable(BFVRWeaponFireAimMathTests
   stereo/WeaponFireAimMathTests.cpp
 )
+
+add_executable(BFVRNativeHandRetargetMathTests
+  stereo/NativeHandRetargetMathTests.cpp
+)
+add_executable(BFVRBFSoldierReferenceFramesTests
+   client/BFSoldierBoneResolver.cpp
+   client/BFSoldierReferenceFrames.cpp
+  client/BFSoldierReferenceFramesTests.cpp
+)
+add_executable(BFVRWeaponPoseRuntimeCacheTests
+  client/WeaponPoseRuntimeCache.cpp
+  client/WeaponPoseRuntimeCacheTests.cpp
+  client/ScopedOffHandSupportPoseCache.cpp
+  settings/UserSettings.cpp
+)
+foreach(target BFVRNativeHandRetargetMathTests BFVRBFSoldierReferenceFramesTests BFVRWeaponPoseRuntimeCacheTests)
+  target_link_libraries(${target} PRIVATE BFVRStereoMath)
+  target_compile_features(${target} PRIVATE cxx_std_20)
+  target_compile_definitions(${target} PRIVATE
+    WIN32_LEAN_AND_MEAN NOMINMAX UNICODE _UNICODE)
+  set_property(TARGET ${target} PROPERTY
+    MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+  if(MSVC)
+    target_compile_options(${target} PRIVATE /W4 /permissive- /utf-8)
+  endif()
+endforeach()
 
 add_executable(BFVRHandWeaponRecoilMathTests
   stereo/HandWeaponRecoilMathTests.cpp
@@ -705,6 +733,15 @@ if(BUILD_TESTING)
   add_test(
     NAME BFVRWeaponFireAimMathTests
     COMMAND BFVRWeaponFireAimMathTests)
+  add_test(
+    NAME BFVRNativeHandRetargetMathTests
+    COMMAND BFVRNativeHandRetargetMathTests)
+  add_test(
+    NAME BFVRBFSoldierReferenceFramesTests
+    COMMAND BFVRBFSoldierReferenceFramesTests)
+  add_test(
+    NAME BFVRWeaponPoseRuntimeCacheTests
+    COMMAND BFVRWeaponPoseRuntimeCacheTests)
   add_test(
     NAME BFVRHandWeaponRecoilMathTests
     COMMAND BFVRHandWeaponRecoilMathTests)

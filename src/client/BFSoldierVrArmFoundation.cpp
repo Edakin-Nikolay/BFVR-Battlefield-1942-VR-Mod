@@ -80,8 +80,13 @@ bool PrepareArm(
     const std::array<float, 3>& handTarget,
     const std::array<float, 3>& shoulderTarget,
     void*& restoredRecord,
-    std::array<float, 3>& restoredTranslation) noexcept
+    std::array<float, 3>& restoredTranslation,
+    std::optional<float>* reachMargin = nullptr) noexcept
 {
+    if (reachMargin != nullptr)
+    {
+        *reachMargin = std::nullopt;
+    }
     if (boneRecords == nullptr || handBone < 2 || handBone >= boneCount ||
         upperArmBone != handBone - 2 || !IsFinite(handTarget) ||
         !IsFinite(shoulderTarget))
@@ -111,6 +116,17 @@ bool PrepareArm(
     const float upperLength = Distance(nativeShoulder, nativeElbow);
     const float forearmLength = Distance(nativeElbow, nativeWrist);
     const float desiredReach = Distance(shoulderTarget, handTarget);
+    // Deep-only diagnostic: exact VR reach margin (metres) from the same
+    // lengths/desiredReach, computed before the unchanged acceptance test so
+    // rejected frames (incl. negative/over-reach) still report it. Stays
+    // nullopt when geometry is unknown/invalid. Never alters the thresholds,
+    // branches, transforms, or IK below.
+    if (reachMargin != nullptr && ValidSegment(upperLength) &&
+        ValidSegment(forearmLength) && std::isfinite(desiredReach))
+    {
+        *reachMargin = upperLength + forearmLength + kReachTolerance -
+            desiredReach;
+    }
     if (!ValidSegment(upperLength) || !ValidSegment(forearmLength) ||
         !std::isfinite(desiredReach) || desiredReach < 0.03F ||
         desiredReach > upperLength + forearmLength + kReachTolerance)
@@ -295,7 +311,7 @@ bool BFSoldierVrArmFoundation::PrepareAfterNativeTransform(
 {
     restore = {};
     if (input.skeleton == nullptr || input.controllerGeneration <= 0 ||
-        !input.rightActive ||
+        (!input.rightActive && !input.leftActive) ||
         !ResolveChains(input.skeleton, resolver, input.rightHandBone,
             input.leftHandBone))
     {
@@ -315,11 +331,16 @@ bool BFSoldierVrArmFoundation::PrepareAfterNativeTransform(
             return false;
         }
 
-        restore.rightApplied = PrepareArm(
-            boneRecords, boneCount, input.rightHandBone,
-            cachedRightUpperArm_, input.rightHandTarget,
-            input.shoulderAnchors.right, restore.upperArmRecords[0],
-            restore.localTranslations[0]);
+        if (input.rightActive)
+        {
+            restore.rightApplied = PrepareArm(
+                boneRecords, boneCount, input.rightHandBone,
+                cachedRightUpperArm_, input.rightHandTarget,
+                input.shoulderAnchors.right, restore.upperArmRecords[0],
+                restore.localTranslations[0],
+                input.captureReachMargin ? &restore.rightReachMargin
+                                         : nullptr);
+        }
         if (input.leftActive && cachedLeftHand_ == input.leftHandBone)
         {
             restore.leftApplied = PrepareArm(

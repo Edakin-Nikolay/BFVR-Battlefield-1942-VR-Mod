@@ -32,6 +32,7 @@ BFSoldierOffHandSupportBinding::Update(
     if (toggleGripStyle_ != toggleGripStyle)
     {
         policy_.Reset();
+        relativeSteering_ = {};
         squeezeHeld_ = false;
         physicalSqueezeHeld_ = false;
         toggleSupportHeld_ = false;
@@ -40,6 +41,7 @@ BFSoldierOffHandSupportBinding::Update(
     if (bindingId_ != input.bindingId ||
         mode_ != input.mode)
     {
+        relativeSteering_ = {};
         closeLeftHandFromRightHandLocal_ = {};
         closeRelationValid_ = false;
         bindingId_ = input.bindingId;
@@ -244,43 +246,57 @@ BFSoldierOffHandSupportBinding::Update(
 
 bool BFSoldierOffHandSupportBinding::
 TryComputeSupportedWeaponSteering(
-    const BFSoldierOffHandSteeringInput& input,
-    stereo::OffHandWeaponSteeringResult& output) noexcept
+    BFSoldierOffHandSteeringInput& input,
+    stereo::OffHandWeaponSteeringResult& output,
+    bool& scopeSupportHeld) noexcept
 {
     output = {};
-    AcquireSRWLockShared(&lock_);
+    scopeSupportHeld = false;
+    AcquireSRWLockExclusive(&lock_);
     const bool gripStillActive = toggleGripStyle_
         ? squeezeHeld_
         : squeezeHeld_ && input.leftSqueezeActive &&
             std::isfinite(input.squeezeValue) &&
             input.squeezeValue >= kSqueezeReleaseThreshold;
-    const bool supported =
+    const bool eligible =
         input.mode ==
             BFSoldierOffHandSupportMode::AuthoredHandSpan &&
         mode_ == input.mode &&
         bindingId_ == input.bindingId &&
         bindingId_ != 0 &&
-        policy_.State() ==
-            stereo::OffHandSupportState::Supported &&
-        gripStillActive &&
         input.sessionFocused &&
         input.leftGripTracked &&
         !input.nativeLeftHandTargetActive &&
         std::isfinite(input.squeezeValue);
-    if (!supported)
+    const bool held = eligible && gripStillActive &&
+        policy_.State() == stereo::OffHandSupportState::Supported;
+    std::optional<stereo::OffHandWeaponSteeringResult> steering;
+    if (input.relativeSteering)
     {
-        ReleaseSRWLockShared(&lock_);
-        return false;
+        if (eligible)
+        {
+            steering = stereo::UpdateRelativeOffHandSteering(relativeSteering_,
+                input.timeSeconds, held, input.controllerGunWorld,
+                input.predictedSupportWorld, input.trackedLeftHandWorld,
+                input.maximumSwingRadians, input.worldUnitsPerMetre);
+            scopeSupportHeld = held && !relativeSteering_.releasing && steering.has_value();
+        }
+        else
+        {
+            relativeSteering_ = {};
+        }
     }
-
-    const auto steering =
-        stereo::ComputeBoundedOffHandWeaponSteering(
+    else if (held)
+    {
+        steering = stereo::ComputeBoundedOffHandWeaponSteering(
             input.controllerGunWorld,
             input.predictedSupportWorld,
             input.trackedLeftHandWorld,
             input.maximumSwingRadians,
             input.worldUnitsPerMetre);
-    ReleaseSRWLockShared(&lock_);
+        scopeSupportHeld = steering.has_value();
+    }
+    ReleaseSRWLockExclusive(&lock_);
     if (!steering.has_value())
     {
         return false;
@@ -293,6 +309,7 @@ void BFSoldierOffHandSupportBinding::Reset() noexcept
 {
     AcquireSRWLockExclusive(&lock_);
     policy_.Reset();
+    relativeSteering_ = {};
     closeLeftHandFromRightHandLocal_ = {};
     bindingId_ = 0;
     mode_ = BFSoldierOffHandSupportMode::Disabled;

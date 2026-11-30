@@ -32,6 +32,10 @@ struct BFSoldierOffHandWeaponSteeringInput
     std::array<float, 3> stanceTranslation = {};
     float maximumSwingRadians = 0.0F;
     float worldUnitsPerMetre = 1.0F;
+    LONG controllerGeneration = 0;
+    double timeSeconds = 0.0;
+    unsigned int physicalWeaponHand = 1;
+    std::optional<std::array<float, 3>> calibratedSupportWristLocal;
 };
 
 // Builds the tracked left-hand world point and asks the support binding for a
@@ -39,6 +43,7 @@ struct BFSoldierOffHandWeaponSteeringInput
 [[nodiscard]] std::optional<stereo::OffHandWeaponSteeringResult>
 TryComputeBFSoldierOffHandWeaponSteering(
     BFSoldierOffHandSupportBinding& binding,
-    const BFSoldierOffHandWeaponSteeringInput& input) noexcept;
+    const BFSoldierOffHandWeaponSteeringInput& input,
+    bool& supportHeld) noexcept;
 
 } // namespace bfvr

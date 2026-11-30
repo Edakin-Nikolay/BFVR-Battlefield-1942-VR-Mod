@@ -18,6 +18,9 @@ struct NativeArmWeaponVisualPose
     const void* activeItem = nullptr;
     int activeItemIndex = -1;
     LONG controllerGeneration = 0;
+    unsigned int physicalWeaponHand = 1;
+    stereo::Matrix4 scopeTrackedGunWorld = {};
+    bool scopeTrackedGunValid = false;
 };
 
 // Publishes the exact fresh view-space offset and its world-space conjugated
@@ -35,6 +38,9 @@ void PublishWeaponVisualPose(
 // BFSoldier lifetime. WeaponFire can reject an unrelated cinematic/death-camera
 // matrix and select pointer aim for gadgets without changing the anatomical
 // hand, item model, or ordinary held-weapon basis.
+// physicalWeaponHand tags the source; readers reject the opposite configured
+// dominant hand. Native left attachment publishes only after its copied root
+// was verified, with identity draw deltas (the native model has already moved).
 void PublishNativeArmWeaponVisualPose(
     const stereo::Matrix4& viewOffset,
     const stereo::Matrix4& worldAttachment,
@@ -45,7 +51,10 @@ void PublishNativeArmWeaponVisualPose(
     const void* soldier,
     const void* activeItem,
     int activeItemIndex,
-    LONG controllerGeneration) noexcept;
+    LONG controllerGeneration,
+    unsigned int physicalWeaponHand = 1,
+    const stereo::Matrix4& scopeTrackedGunWorld = {},
+    bool scopeTrackedGunValid = false) noexcept;
 
 // Legacy view-offset-only publication remains available while callers migrate
 // to PublishWeaponVisualPose. It deliberately does not manufacture a world

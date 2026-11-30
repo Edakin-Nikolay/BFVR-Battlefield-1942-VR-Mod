@@ -23,6 +23,11 @@ bfvr::BFSoldierAttachmentPoseSample Sample(const float x) noexcept
     sample.leftHandLocal.values[3][3] = 1.0F;
     sample.leftHandBone = 7;
     sample.leftHandValid = true;
+    for (std::size_t i = 0; i < 4; ++i)
+        sample.soldierWorld.values[i][i] = 1;
+    sample.soldierWorld.values[3][0] = x * 100;
+    sample.soldierWorldValid = true;
+    sample.controllerInjected = x > 1;
     return sample;
 }
 
@@ -39,8 +44,11 @@ bool PairsCurrentItemWithPreviousSubmittedHand() noexcept
             second.has_value() &&
                 second->rightHandLocal.values[3][0] == 1.0F &&
                 second->leftHandLocal.values[3][0] == 11.0F &&
-                second->leftHandBone == 7 && second->leftHandValid,
-            "item transform was not paired with the prior submitted hands");
+                 second->leftHandBone == 7 && second->leftHandValid &&
+                 second->soldierWorldValid &&
+                 second->soldierWorld.values[3][0] == 100 &&
+                 !second->controllerInjected,
+            "item transform was not paired with prior hands and soldier world");
 }
 
 bool BindingChangesCannotReuseAHandSample() noexcept
@@ -79,6 +87,25 @@ bool ResetRequiresACompleteNewPair() noexcept
         "reset retained a deferred attachment sample");
 }
 
+bool CalibrationRejectsSolvedFallbacks() noexcept
+{
+    using bfvr::IsNativeAttachmentCalibrationSampleEligible;
+    bfvr::BFSoldierAttachmentPosePairer pairer;
+    int soldier = 0, skeleton = 0, item = 0;
+    [[maybe_unused]] const auto first = pairer.Advance(
+        &soldier, &skeleton, &item, Sample(2));
+    const auto previous = pairer.Advance(
+        &soldier, &skeleton, &item, Sample(1));
+    return Expect(previous.has_value() && previous->controllerInjected,
+        "injected source tag was lost") &&
+        Expect(!IsNativeAttachmentCalibrationSampleEligible(true, true),
+            "left calibration accepted a solved fallback") &&
+        Expect(IsNativeAttachmentCalibrationSampleEligible(true, false),
+            "left calibration rejected an authored pair") &&
+        Expect(IsNativeAttachmentCalibrationSampleEligible(false, true),
+            "right default calibration policy changed");
+}
+
 } // namespace
 
 int main()
@@ -86,7 +113,8 @@ int main()
     const bool passed =
         PairsCurrentItemWithPreviousSubmittedHand() &&
         BindingChangesCannotReuseAHandSample() &&
-        ResetRequiresACompleteNewPair();
+        ResetRequiresACompleteNewPair() &&
+        CalibrationRejectsSolvedFallbacks();
     if (!passed)
     {
         return 1;

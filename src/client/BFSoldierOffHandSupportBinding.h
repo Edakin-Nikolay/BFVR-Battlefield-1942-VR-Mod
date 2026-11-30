@@ -58,6 +58,8 @@ struct BFSoldierOffHandSupportOutput
 struct BFSoldierOffHandSteeringInput
 {
     std::uint64_t bindingId = 0;
+    double timeSeconds = 0.0;
+    bool relativeSteering = false;
     float squeezeValue = 0.0F;
     bool sessionFocused = false;
     bool leftGripTracked = false;
@@ -81,14 +83,16 @@ public:
     [[nodiscard]] BFSoldierOffHandSupportOutput Update(
         const BFSoldierOffHandSupportInput& input) noexcept;
     [[nodiscard]] bool TryComputeSupportedWeaponSteering(
-        const BFSoldierOffHandSteeringInput& input,
-        stereo::OffHandWeaponSteeringResult& output) noexcept;
+        BFSoldierOffHandSteeringInput& input,
+        stereo::OffHandWeaponSteeringResult& output,
+        bool& scopeSupportHeld) noexcept;
     void Reset() noexcept;
 
 private:
     SRWLOCK lock_ = SRWLOCK_INIT;
     stereo::OffHandSupportPolicy policy_{
         stereo::OffHandSupportConfiguration{}};
+    stereo::RelativeOffHandSteeringState relativeSteering_ = {};
     stereo::Matrix4 closeLeftHandFromRightHandLocal_ = {};
     std::uint64_t bindingId_ = 0;
     BFSoldierOffHandSupportMode mode_ =

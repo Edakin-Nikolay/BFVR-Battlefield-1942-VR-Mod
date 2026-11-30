@@ -1,4 +1,6 @@
 #include "client/WeaponPoseRuntimeCache.h"
+#include "settings/UserSettings.h"
+#include "stereo/DominantHandMath.h"
 
 namespace
 {
@@ -15,6 +17,9 @@ struct WeaponViewOffsetState
     const void* activeItem = nullptr;
     int activeItemIndex = -1;
     LONG controllerGeneration = 0;
+    unsigned int physicalWeaponHand = 1;
+    bfvr::stereo::Matrix4 scopeTrackedGunWorld = {};
+    bool scopeTrackedGunValid = false;
     DWORD publishedAt = 0;
     bool viewOffsetValid = false;
     bool worldAttachmentValid = false;
@@ -37,7 +42,10 @@ void Publish(
     const void* soldier = nullptr,
     const void* activeItem = nullptr,
     int activeItemIndex = -1,
-    bool nativeArmPoseValid = false) noexcept
+    bool nativeArmPoseValid = false,
+    unsigned int physicalWeaponHand = 1,
+    const bfvr::stereo::Matrix4& scopeTrackedGunWorld = {},
+    bool scopeTrackedGunValid = false) noexcept
 {
     AcquireSRWLockExclusive(&g_lock);
     g_state.viewOffset = viewOffset;
@@ -50,6 +58,9 @@ void Publish(
     g_state.activeItem = activeItem;
     g_state.activeItemIndex = activeItemIndex;
     g_state.controllerGeneration = controllerGeneration;
+    g_state.physicalWeaponHand = physicalWeaponHand;
+    g_state.scopeTrackedGunWorld = scopeTrackedGunWorld;
+    g_state.scopeTrackedGunValid = scopeTrackedGunValid;
     g_state.publishedAt = GetTickCount();
     g_state.viewOffsetValid = viewOffsetValid;
     g_state.worldAttachmentValid = worldAttachmentValid;
@@ -85,7 +96,10 @@ void PublishNativeArmWeaponVisualPose(
     const void* soldier,
     const void* activeItem,
     int activeItemIndex,
-    LONG controllerGeneration) noexcept
+    LONG controllerGeneration,
+    unsigned int physicalWeaponHand,
+    const stereo::Matrix4& scopeTrackedGunWorld,
+    bool scopeTrackedGunValid) noexcept
 {
     Publish(
         viewOffset,
@@ -100,7 +114,10 @@ void PublishNativeArmWeaponVisualPose(
         soldier,
         activeItem,
         activeItemIndex,
-        soldier != nullptr);
+        soldier != nullptr && physicalWeaponHand < 2,
+        physicalWeaponHand,
+        scopeTrackedGunWorld,
+        scopeTrackedGunValid);
 }
 
 void PublishWeaponViewOffset(
@@ -178,11 +195,19 @@ bool ReadFreshNativeArmWeaponVisualPose(
         g_state.soldier,
         g_state.activeItem,
         g_state.activeItemIndex,
-        g_state.controllerGeneration};
+        g_state.controllerGeneration,
+        g_state.physicalWeaponHand,
+        g_state.scopeTrackedGunWorld,
+        g_state.scopeTrackedGunValid};
     const DWORD publishedAt = g_state.publishedAt;
     const bool valid = g_state.nativeArmPoseValid;
     ReleaseSRWLockShared(&g_lock);
-    if (!valid || GetTickCount() - publishedAt > maximumAgeMs)
+    const auto selectedHand = stereo::DominantHandIndex(
+        settings::DecodeUserSettings(
+            settings::ProcessUserSettingsRuntime().Current()).dominantHand ==
+                settings::DominantHand::Left);
+    if (!valid || snapshot.physicalWeaponHand != selectedHand ||
+        GetTickCount() - publishedAt > maximumAgeMs)
     {
         return false;
     }

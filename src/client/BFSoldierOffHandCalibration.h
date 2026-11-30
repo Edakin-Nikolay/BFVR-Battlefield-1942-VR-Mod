@@ -9,6 +9,9 @@
 namespace bfvr
 {
 
+[[nodiscard]] bool MatchesBFSoldierBar1918PalmTemplate(
+    const void* activeItem, LONG activeItemIndex) noexcept;
+
 struct BFSoldierOffHandCalibrationInput
 {
     void* soldier = nullptr;

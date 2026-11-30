@@ -20,14 +20,18 @@ void PublishScopedOffHandSupportPose(
     const std::uint64_t bindingId,
     const stereo::Matrix4& oneHandGunWorld,
     const stereo::Matrix4& predictedSupportWorld,
-    const bool supported) noexcept
+    const bool supported,
+    const LONG controllerGeneration,
+    const unsigned int physicalWeaponHand) noexcept
 {
     AcquireSRWLockExclusive(&g_lock);
     g_pose = {
         oneHandGunWorld,
         predictedSupportWorld,
         bindingId,
-        supported};
+        supported,
+        controllerGeneration,
+        physicalWeaponHand};
     g_publishedAt = GetTickCount();
     g_valid = bindingId != 0;
     ReleaseSRWLockExclusive(&g_lock);

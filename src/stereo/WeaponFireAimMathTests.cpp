@@ -459,6 +459,274 @@ bool TestAnatomicalHandRecoversItemFunctionalBasis()
         "non-rigid hand-to-functional relation was accepted");
 }
 
+bool TestAttachedNativeHandMatrixUsesFullRigidComposition()
+{
+    constexpr std::string_view test = "attached native hand composition";
+    auto functionalWorld = MultiplyMatrices(
+        YawRightAngle(),
+        PitchUpRightAngle());
+    functionalWorld.values[3][0] = 3.0F;
+    functionalWorld.values[3][1] = -2.0F;
+    functionalWorld.values[3][2] = 5.0F;
+    auto handFromFunctional = MultiplyMatrices(
+        PitchUpRightAngle(),
+        YawRightAngle());
+    handFromFunctional.values[3][0] = 0.4F;
+    handFromFunctional.values[3][1] = -0.3F;
+    handFromFunctional.values[3][2] = 0.2F;
+
+    const auto attached =
+        bfvr::stereo::MakeD3D8AttachedNativeHandMatrix(
+            functionalWorld,
+            handFromFunctional);
+    const auto controllerDirected =
+        bfvr::stereo::MakeD3D8ControllerDirectedNativeHandMatrix(
+            functionalWorld,
+            handFromFunctional);
+    const auto expected = MultiplyMatrices(
+        handFromFunctional,
+        functionalWorld);
+    if (!attached.has_value() || !controllerDirected.has_value())
+    {
+        return Expect(false, test, "valid rigid hand attachment was rejected");
+    }
+    for (std::size_t row = 0; row < 4; ++row)
+    {
+        for (std::size_t column = 0; column < 4; ++column)
+        {
+            if (!Expect(
+                    NearlyEqual(
+                        attached->values[row][column],
+                        expected.values[row][column]),
+                    test,
+                    "attached hand did not equal handFromFunctional * functionalWorld"))
+            {
+                return false;
+            }
+        }
+    }
+    if (!Expect(
+            !NearlyEqual(attached->values[3][0], functionalWorld.values[3][0]) ||
+                !NearlyEqual(attached->values[3][1], functionalWorld.values[3][1]) ||
+                !NearlyEqual(attached->values[3][2], functionalWorld.values[3][2]),
+            test,
+            "fixture did not exercise translated full composition") ||
+        !Expect(
+            NearlyEqual(
+                controllerDirected->values[3][0],
+                functionalWorld.values[3][0]) &&
+                NearlyEqual(
+                    controllerDirected->values[3][1],
+                    functionalWorld.values[3][1]) &&
+                NearlyEqual(
+                    controllerDirected->values[3][2],
+                    functionalWorld.values[3][2]),
+            test,
+            "controller-directed API no longer retains controller translation"))
+    {
+        return false;
+    }
+
+    const auto recoveredRelation =
+        bfvr::stereo::MakeD3D8NativeHandFromFunctionalTransform(
+            functionalWorld,
+            *attached);
+    if (!recoveredRelation.has_value())
+    {
+        return Expect(false, test, "full inverse hand/functional roundtrip was rejected");
+    }
+    const auto recoveredFunctional =
+        bfvr::stereo::MakeD3D8FunctionalFromNativeHandTransform(
+            *attached,
+            *recoveredRelation);
+    if (!recoveredFunctional.has_value())
+    {
+        return Expect(false, test, "full inverse functional/hand roundtrip was rejected");
+    }
+    for (std::size_t row = 0; row < 4; ++row)
+    {
+        for (std::size_t column = 0; column < 4; ++column)
+        {
+            if (!Expect(
+                    NearlyEqual(
+                        recoveredRelation->values[row][column],
+                        handFromFunctional.values[row][column]) &&
+                        NearlyEqual(
+                            recoveredFunctional->values[row][column],
+                            functionalWorld.values[row][column]),
+                    test,
+                    "hand/functional inverse roundtrip changed a matrix"))
+            {
+                return false;
+            }
+        }
+    }
+
+    const auto point = TransformRowVectorForTest(
+        {0.25F, -0.5F, 1.0F, 1.0F},
+        *attached);
+    const auto expectedPoint = TransformRowVectorForTest(
+        TransformRowVectorForTest(
+            {0.25F, -0.5F, 1.0F, 1.0F},
+            handFromFunctional),
+        functionalWorld);
+    const auto xAxis = TransformRowVectorForTest({1, 0, 0, 0}, *attached);
+    const auto yAxis = TransformRowVectorForTest({0, 1, 0, 0}, *attached);
+    const auto zAxis = TransformRowVectorForTest({0, 0, 1, 0}, *attached);
+    if (!Expect(
+            NearlyEqual(point.x, 2.55F) &&
+                NearlyEqual(point.y, -2.10F) &&
+                NearlyEqual(point.z, 4.30F) && NearlyEqual(point.w, 1) &&
+                NearlyEqual(xAxis.x, -1) && NearlyEqual(xAxis.y, 0) &&
+                NearlyEqual(xAxis.z, 0) && NearlyEqual(xAxis.w, 0) &&
+                NearlyEqual(yAxis.x, 0) && NearlyEqual(yAxis.y, 1) &&
+                NearlyEqual(yAxis.z, 0) && NearlyEqual(yAxis.w, 0) &&
+                NearlyEqual(zAxis.x, 0) && NearlyEqual(zAxis.y, 0) &&
+                NearlyEqual(zAxis.z, -1) && NearlyEqual(zAxis.w, 0),
+            test,
+            "known point/basis changed under full attachment composition"))
+    {
+        return false;
+    }
+    return Expect(
+        NearlyEqual(point.x, expectedPoint.x) &&
+            NearlyEqual(point.y, expectedPoint.y) &&
+            NearlyEqual(point.z, expectedPoint.z) &&
+            NearlyEqual(point.w, expectedPoint.w),
+        test,
+        "row-vector point transform disagreed with sequential rigid transforms");
+}
+
+bool TestAttachedNativeHandUsesExplicitDistinctHandBases()
+{
+    constexpr std::string_view test = "explicit left/right hand bases";
+    auto leftHandFromFunctional = MultiplyMatrices(
+        YawRightAngle(),
+        PitchUpRightAngle());
+    leftHandFromFunctional.values[3][0] = -0.12F;
+    leftHandFromFunctional.values[3][1] = 0.07F;
+    leftHandFromFunctional.values[3][2] = 0.03F;
+    auto rightHandFromFunctional = MultiplyMatrices(
+        PitchUpRightAngle(),
+        YawRightAngle());
+    rightHandFromFunctional.values[3][0] = 0.16F;
+    rightHandFromFunctional.values[3][1] = -0.04F;
+    rightHandFromFunctional.values[3][2] = 0.09F;
+    auto functionalWorld = MultiplyMatrices(
+        PitchUpRightAngle(),
+        YawRightAngle());
+    functionalWorld.values[3][0] = 8.0F;
+    functionalWorld.values[3][1] = 2.0F;
+    functionalWorld.values[3][2] = -6.0F;
+
+    const auto left =
+        bfvr::stereo::MakeD3D8AttachedNativeHandMatrix(
+            functionalWorld,
+            leftHandFromFunctional);
+    const auto right =
+        bfvr::stereo::MakeD3D8AttachedNativeHandMatrix(
+            functionalWorld,
+            rightHandFromFunctional);
+    const auto expectedLeft = MultiplyMatrices(
+        leftHandFromFunctional,
+        functionalWorld);
+    const auto expectedRight = MultiplyMatrices(
+        rightHandFromFunctional,
+        functionalWorld);
+    if (!left.has_value() || !right.has_value())
+    {
+        return Expect(false, test, "valid explicit left/right bases were rejected");
+    }
+    bool distinct = false;
+    for (std::size_t row = 0; row < 4; ++row)
+    {
+        for (std::size_t column = 0; column < 4; ++column)
+        {
+            if (!Expect(
+                    NearlyEqual(
+                        left->values[row][column],
+                        expectedLeft.values[row][column]) &&
+                        NearlyEqual(
+                            right->values[row][column],
+                            expectedRight.values[row][column]),
+                    test,
+                    "left/right result did not use its explicit authored basis"))
+            {
+                return false;
+            }
+            distinct = distinct || !NearlyEqual(
+                left->values[row][column],
+                right->values[row][column]);
+        }
+    }
+    return Expect(
+        distinct,
+        test,
+        "different authored hand bases produced the same result");
+}
+
+bool TestAttachedNativeHandRejectsInvalidRigidInputs()
+{
+    constexpr std::string_view test = "attached native hand fail-closed inputs";
+    const auto valid = IdentityMatrix();
+    const auto rejects = [&](const bfvr::stereo::Matrix4& invalid,
+                             std::string_view detail)
+    {
+        return Expect(
+            !bfvr::stereo::MakeD3D8AttachedNativeHandMatrix(
+                 invalid,
+                 valid).has_value() &&
+                !bfvr::stereo::MakeD3D8AttachedNativeHandMatrix(
+                     valid,
+                     invalid).has_value(),
+            test,
+            detail);
+    };
+
+    auto nonFinite = valid;
+    nonFinite.values[0][0] = std::numeric_limits<float>::quiet_NaN();
+    if (!rejects(nonFinite, "NaN in either matrix argument was accepted"))
+    {
+        return false;
+    }
+    nonFinite = valid;
+    nonFinite.values[3][2] = std::numeric_limits<float>::infinity();
+    if (!rejects(nonFinite, "infinity in either matrix argument was accepted"))
+    {
+        return false;
+    }
+
+    auto scaled = valid;
+    scaled.values[0][0] = 2.0F;
+    if (!rejects(scaled, "scale in either matrix argument was accepted"))
+    {
+        return false;
+    }
+    auto sheared = valid;
+    sheared.values[0][1] = 0.25F;
+    if (!rejects(sheared, "shear in either matrix argument was accepted"))
+    {
+        return false;
+    }
+    auto reflected = valid;
+    reflected.values[2][2] = -1.0F;
+    if (!rejects(reflected, "improper reflection in either argument was accepted"))
+    {
+        return false;
+    }
+    auto singular = valid;
+    singular.values[2][2] = 0.0F;
+    if (!rejects(singular, "singular matrix in either argument was accepted"))
+    {
+        return false;
+    }
+    auto nonAffine = valid;
+    nonAffine.values[0][3] = 0.1F;
+    return rejects(
+        nonAffine,
+        "non-affine matrix in either argument was accepted");
+}
+
 bool TestLegacyCameraRecoilBecomesHeldWeaponRecoil()
 {
     constexpr std::string_view test = "legacy recoil transferred to weapon";
@@ -893,6 +1161,9 @@ int main()
         TestDirectedFireRayMatchesWorldCrosshairEndpoint() &&
         TestNativeHandPreservesAuthoredFireToWristRotation() &&
         TestAnatomicalHandRecoversItemFunctionalBasis() &&
+        TestAttachedNativeHandMatrixUsesFullRigidComposition() &&
+        TestAttachedNativeHandUsesExplicitDistinctHandBases() &&
+        TestAttachedNativeHandRejectsInvalidRigidInputs() &&
         TestLegacyCameraRecoilBecomesHeldWeaponRecoil() &&
         TestNativePositionAndWorldAttachmentArePreserved() &&
         TestNativeArmFireAnchorDistancesRejectCinematicOrigin() &&

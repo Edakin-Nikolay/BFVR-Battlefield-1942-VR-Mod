@@ -57,6 +57,16 @@ MakeD3D8ControllerDirectedNativeHandMatrix(
     const Matrix4& controllerGunWorld,
     const Matrix4& nativeHandFromFireRotation) noexcept;
 
+// Full attachment inverse: handWorld = handFromFunctional * functionalWorld.
+// BF1942 row vectors, active rigid transforms, common world units (metres in
+// the arm runtime). Unlike the rotation-only controller path above, preserves
+// the authored wrist offset. Each anatomical hand requires its own validated
+// relation in its actual bone frame; a right-hand relation is not a left grip.
+[[nodiscard]] std::optional<Matrix4>
+MakeD3D8AttachedNativeHandMatrix(
+    const Matrix4& functionalWorld,
+    const Matrix4& nativeHandFromFunctionalTransform) noexcept;
+
 // Inverts the complete authored hand-from-functional transform so a
 // controller-owned anatomical wrist recovers both the item's direction and its
 // origin offset without forcing the wrist to point like the item.

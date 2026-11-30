@@ -21,9 +21,10 @@ struct TrackedScopeAimSample
     bool leftSqueezeActive = false;
 };
 
-// Reconstructs the same raw right-controller aim * current soldier-world basis
+// Reconstructs the same raw dominant-controller aim * current soldier-world basis
 // used by native 1P arm IK, but does not depend on BF1942 updating or rendering
 // that arm. It is read-only and intended only for an already-verified scope.
+// Legacy leftGrip/leftSqueeze fields describe the support role, not physical L.
 [[nodiscard]] bool ReadFreshTrackedScopeAim(
     const void* expectedSoldier,
     TrackedScopeAimSample& result,

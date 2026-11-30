@@ -69,7 +69,11 @@ int main()
     const bool passed =
         DominantHandIndexMapsHandedness() &&
         SupportHandIndexMapsHandedness() &&
-        IndicesStayComplementary();
+        IndicesStayComplementary() &&
+        Expect(bfvr::stereo::DominantHandMask(false) == 2U,
+            "right-dominant haptics must target physical right") &&
+        Expect(bfvr::stereo::DominantHandMask(true) == 1U,
+            "left-dominant haptics must target physical left");
     if (passed)
     {
         std::puts("Dominant hand math tests passed.");

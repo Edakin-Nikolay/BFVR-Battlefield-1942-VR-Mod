@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 
 namespace bfvr
 {
@@ -31,6 +32,10 @@ struct BFSoldierVrArmFoundationInput
     std::int32_t controllerGeneration = 0;
     bool rightActive = false;
     bool leftActive = false;
+    // Deep-only: when true, PrepareArm reports the exact right VR reach margin
+    // for this call. Off by default; set only by the sampled deep trace so the
+    // margin is not computed for ordinary frames. No behavior impact.
+    bool captureReachMargin = false;
 };
 
 struct BFSoldierVrArmFoundationRestore
@@ -39,6 +44,12 @@ struct BFSoldierVrArmFoundationRestore
     std::array<std::array<float, 3>, 2> localTranslations = {};
     bool rightApplied = false;
     bool leftApplied = false;
+    // Optional deep-only right VR reach margin (metres): upperLength +
+    // forearmLength + kReachTolerance - desiredReach, computed before the
+    // unchanged acceptance test (incl. negative/over-reach frames). nullopt
+    // marks unknown (not sampled / invalid geometry). Diagnostic only; no
+    // behavior or decision impact.
+    std::optional<float> rightReachMargin = std::nullopt;
 };
 
 // Applies a temporary translation only to each local upper-arm origin after

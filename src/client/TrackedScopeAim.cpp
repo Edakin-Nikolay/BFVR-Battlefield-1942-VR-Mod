@@ -2,6 +2,9 @@
 
 #include "client/ControllerInputCache.h"
 #include "presenter/SharedPresentationProtocol.h"
+#include "settings/UserSettings.h"
+#include "stereo/DominantHandMath.h"
+#include "stereo/ArmVrPoseMath.h"
 #include "stereo/WeaponPoseMath.h"
 
 #include <cmath>
@@ -13,8 +16,14 @@ namespace
 {
 using Matrix4 = bfvr::stereo::Matrix4;
 
-constexpr DWORD kRightControllerHand = 1;
 constexpr float kBf1942WorldUnitsPerMeter = 1.0F;
+
+bool IsLeftDominantHand() noexcept
+{
+    return bfvr::settings::DecodeUserSettings(
+               bfvr::settings::ProcessUserSettingsRuntime().Current())
+               .dominantHand == bfvr::settings::DominantHand::Left;
+}
 
 bool IsFinite(const Matrix4& matrix) noexcept
 {
@@ -142,24 +151,27 @@ bool ReadFreshTrackedScopeAim(
     {
         return false;
     }
-    const D3D8RuntimeControllerHand& right =
-        controller.hands[kRightControllerHand];
-    if (!HasTrackedGrip(right) || !HasTrackedAim(right))
+    const bool leftDominant = IsLeftDominantHand();
+    const DWORD dominantHandIndex = bfvr::stereo::DominantHandIndex(leftDominant);
+    const DWORD supportHandIndex = bfvr::stereo::SupportHandIndex(leftDominant);
+    const D3D8RuntimeControllerHand& dominant =
+        controller.hands[dominantHandIndex];
+    if (!HasTrackedGrip(dominant) || !HasTrackedAim(dominant))
     {
         return false;
     }
 
     const stereo::Pose controllerWeaponPose = {
         {
-            right.gripPose.positionX,
-            right.gripPose.positionY,
-            right.gripPose.positionZ},
+            dominant.gripPose.positionX,
+            dominant.gripPose.positionY,
+            dominant.gripPose.positionZ},
         {
-            right.aimPose.orientationX,
-            right.aimPose.orientationY,
-            right.aimPose.orientationZ,
-            right.aimPose.orientationW}};
-    const auto controllerGunLocal =
+            dominant.aimPose.orientationX,
+            dominant.aimPose.orientationY,
+            dominant.aimPose.orientationZ,
+            dominant.aimPose.orientationW}};
+    auto controllerGunLocal =
         stereo::MakeD3D8AbsoluteGripWeaponDelta(
             IdentityMatrix(),
             controllerWeaponPose,
@@ -168,6 +180,25 @@ bool ReadFreshTrackedScopeAim(
     if (!controllerGunLocal.has_value() || !soldierWorld.has_value())
     {
         return false;
+    }
+    if (leftDominant)
+    {
+        const auto scopeSettings = settings::DecodeUserSettings(
+            settings::ProcessUserSettingsRuntime().Current());
+        // Match the calibrated dominant-wrist pivot used by native support.
+        // Both raw scope hands omit the same tracking/stance origin, so it
+        // cancels; the user wrist offset must not be dropped with that origin.
+        const auto calibrated = stereo::ApplyArmVrHandPositionCalibration(
+            {controllerGunLocal->values[3][0], controllerGunLocal->values[3][1],
+                controllerGunLocal->values[3][2]},
+            {scopeSettings.leftHandPositionXCentimeters, scopeSettings.leftHandPositionYCentimeters,
+                scopeSettings.leftHandPositionZCentimeters});
+        if (!calibrated.has_value())
+        {
+            return false;
+        }
+        for (std::size_t axis = 0; axis < 3; ++axis)
+            controllerGunLocal->values[3][axis] = (*calibrated)[axis];
     }
     const Matrix4 controllerGunWorld = Multiply(
         *controllerGunLocal,
@@ -183,22 +214,26 @@ bool ReadFreshTrackedScopeAim(
     result.predictedDisplayTime = controller.predictedDisplayTime;
     result.sessionFocused = controller.sessionFocused;
 
-    const D3D8RuntimeControllerHand& left = controller.hands[0];
-    result.leftSqueezeValue = left.squeezeValue;
+    // Legacy field semantics are preserved: controllerGunWorld is the primary
+    // weapon basis (now the dominant hand) and leftGripWorld carries the
+    // support-hand grip. Default right dominance keeps the original indices.
+    const D3D8RuntimeControllerHand& support =
+        controller.hands[supportHandIndex];
+    result.leftSqueezeValue = support.squeezeValue;
     result.leftSqueezeActive =
-        (left.flags & shared::kControllerHandFlagSqueezeActive) != 0;
-    if (HasTrackedGrip(left))
+        (support.flags & shared::kControllerHandFlagSqueezeActive) != 0;
+    if (HasTrackedGrip(support))
     {
         const stereo::Pose leftGripPose = {
             {
-                left.gripPose.positionX,
-                left.gripPose.positionY,
-                left.gripPose.positionZ},
+                support.gripPose.positionX,
+                support.gripPose.positionY,
+                support.gripPose.positionZ},
             {
-                left.gripPose.orientationX,
-                left.gripPose.orientationY,
-                left.gripPose.orientationZ,
-                left.gripPose.orientationW}};
+                support.gripPose.orientationX,
+                support.gripPose.orientationY,
+                support.gripPose.orientationZ,
+                support.gripPose.orientationW}};
         const auto leftGripLocal =
             stereo::MakeD3D8AbsoluteGripWeaponDelta(
                 IdentityMatrix(),

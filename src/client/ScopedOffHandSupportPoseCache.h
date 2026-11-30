@@ -15,6 +15,8 @@ struct ScopedOffHandSupportPose
     stereo::Matrix4 predictedSupportWorld = {};
     std::uint64_t bindingId = 0;
     bool supported = false;
+    LONG controllerGeneration = 0;
+    unsigned int physicalWeaponHand = 1;
 };
 
 // Publishes the pure geometry already evaluated by the native-arm primary
@@ -24,7 +26,9 @@ void PublishScopedOffHandSupportPose(
     std::uint64_t bindingId,
     const stereo::Matrix4& oneHandGunWorld,
     const stereo::Matrix4& predictedSupportWorld,
-    bool supported) noexcept;
+    bool supported,
+    LONG controllerGeneration = 0,
+    unsigned int physicalWeaponHand = 1) noexcept;
 
 [[nodiscard]] bool ReadFreshScopedOffHandSupportPose(
     std::uint64_t expectedBindingId,
