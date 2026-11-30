@@ -23,6 +23,52 @@ namespace bfvr::stereo
     const Matrix4& cameraInStation,
     const Matrix4& stationWorld) noexcept;
 
+// Pure pre-HMD fixed-anchor stick heading composition. Builds a camera-to-world
+// pose for a mounted station whose heading is driven by the stick rather than
+// the game's live turret. The captured station-local camera translation is
+// preserved (the camera does not orbit); only the orientation is offset by the
+// stick. No runtime/HMD/calibration state is read and no clamp or culling is
+// applied, so the result is a pure pre-HMD pose a caller may gate or present.
+//
+// Conventions (D3D8 row-vector, +X right, +Y up, +Z forward):
+//   * yawRadians turns the camera forward (+Z) toward +X about the station's
+//     local +Y (station-space yaw), matching the project's Yaw() basis.
+//   * pitchRadians turns the camera forward (+Z) toward +Y about the camera's
+//     own local +X, applied to the captured orientation before the station yaw.
+//   * The orientation is composed as pitch * capturedOrientation * yaw; with
+//     both angles zero the result equals ComposeD3D8MountedCameraFromAnchor for
+//     a proper rigid anchor, so a deactivated stick reproduces the anchor.
+// Tolerances and timing are the caller's; non-finite angles or non-rigid inputs
+// return no value rather than an unvalidated pose.
+[[nodiscard]] std::optional<Matrix4> ComposeD3D8FixedMountedStickCamera(
+    const Matrix4& cameraInStation,
+    const Matrix4& capturedStationWorld,
+    double yawRadians,
+    double pitchRadians) noexcept;
+
+// Stationary drift gate for a mounted station: true while the station's current
+// world transform stays within caller-supplied tolerances of the original
+// capture, false once it has moved or rotated beyond them (or when the inputs
+// or tolerances are not valid). Comparison is always against the original
+// capture (capturedStationWorld), never a previous frame, so the gate is
+// stateless and safe to call every frame.
+//
+// Rigidity: both transforms must be rigid-affine (existing IsRigidAffine) and
+// have a positive determinant (proper rotations, not reflections). Non-finite
+// or negative tolerances are invalid and return false.
+//
+// Translation is compared in world units using a double norm-squared of the
+// translation-row delta against translationTolerance squared. Rotation is the
+// principal angle between the two proper bases, computed from row-normalized
+// rotation blocks via a stable atan2 of the antisymmetric part and the trace,
+// then compared against rotationToleranceRadians. No runtime constants are
+// introduced; both tolerances are caller input.
+[[nodiscard]] bool IsD3D8MountedStationWithinReference(
+    const Matrix4& capturedStationWorld,
+    const Matrix4& observedStationWorld,
+    double translationTolerance,
+    double rotationToleranceRadians) noexcept;
+
 // Interior volume available to the head inside an occupied mounted station,
 // measured in the station's local frame from the captured camera anchor. BFVR
 // has no per-vehicle hull geometry source, so these half-extents are named

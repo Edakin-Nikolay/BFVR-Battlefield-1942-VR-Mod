@@ -5,6 +5,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdint>
+#include <limits>
 
 namespace
 {
@@ -975,6 +976,244 @@ bool TestStickDeadzoneAndReleaseHold() noexcept
     return std::fabs(StepMountedStickCameraPolicy(s, StickInput(2, 5, 5, 5000000000LL, 0.0F, 0.0F), L).yawOffsetRad - expected) <= kTolerance; // release holds
 }
 
+// --- Fixed (pre-HMD) stick camera and reference-drift deterministic tests ---
+
+// Pitch about the camera's local +X (D3D8 row-vector): positive turns +Z toward
+// +Y, matching the production RotationPitchAboutCameraX basis.
+Matrix4 Pitch(float radians) noexcept
+{
+    Matrix4 result = Identity();
+    const float cosine = std::cos(radians);
+    const float sine = std::sin(radians);
+    result.values[1][1] = cosine;
+    result.values[1][2] = -sine;
+    result.values[2][1] = sine;
+    result.values[2][2] = cosine;
+    return result;
+}
+
+// Documented stick composition (pitch * captured * yaw) with the captured
+// station-local translation preserved, derived independently of the function
+// under test so an order or translation mistake is not simply echoed.
+Matrix4 ExpectedStickPose(
+    const Matrix4& cameraInStation,
+    const Matrix4& capturedStationWorld,
+    double yawRadians,
+    double pitchRadians) noexcept
+{
+    Matrix4 capturedRot = cameraInStation;
+    for (std::size_t column = 0; column < 4; ++column)
+    {
+        capturedRot.values[3][column] = column == 3 ? 1.0F : 0.0F;
+    }
+    Matrix4 orientation = Multiply(
+        Multiply(Pitch(static_cast<float>(pitchRadians)), capturedRot),
+        Yaw(static_cast<float>(yawRadians)));
+    for (std::size_t column = 0; column < 4; ++column)
+    {
+        orientation.values[3][column] = cameraInStation.values[3][column];
+    }
+    return Multiply(orientation, capturedStationWorld);
+}
+
+// Zero stick angles reproduce the legacy anchored (gun-decoupled) pose, so a
+// deactivated stick yields exactly the anchored camera.
+bool TestFixedStickZeroAnglesEqualsLegacyAnchoredPose() noexcept
+{
+    const Matrix4 cameraInStation =
+        Multiply(Translation(0.20F, 1.40F, -0.50F), Yaw(0.30F));
+    const Matrix4 station = Translation(10.0F, 2.0F, -4.0F);
+    const auto legacy =
+        bfvr::stereo::ComposeD3D8MountedCameraFromAnchor(cameraInStation, station);
+    const auto stick = bfvr::stereo::ComposeD3D8FixedMountedStickCamera(
+        cameraInStation, station, 0.0, 0.0);
+    return legacy.has_value() && stick.has_value() &&
+        NearlyEqual(*stick, *legacy);
+}
+
+// With an identity basis, +90deg yaw turns forward (+Z) toward +X and +90deg
+// pitch turns forward (+Z) toward +Y.
+bool TestFixedStickIdentityBasisYawPitchAxes() noexcept
+{
+    const Matrix4 camera = Identity();
+    const Matrix4 station = Identity();
+    const auto yaw =
+        bfvr::stereo::ComposeD3D8FixedMountedStickCamera(camera, station, kHalfPi, 0.0);
+    const auto pitch =
+        bfvr::stereo::ComposeD3D8FixedMountedStickCamera(camera, station, 0.0, kHalfPi);
+    if (!yaw.has_value() || !pitch.has_value())
+    {
+        return false;
+    }
+    const Vec3 fwdYaw{yaw->values[2][0], yaw->values[2][1], yaw->values[2][2]};
+    const Vec3 fwdPitch{pitch->values[2][0], pitch->values[2][1], pitch->values[2][2]};
+    return NearlyEqual(fwdYaw, Vec3{1.0F, 0.0F, 0.0F}) &&
+        NearlyEqual(fwdPitch, Vec3{0.0F, 1.0F, 0.0F});
+}
+
+// A nonaligned anchor plus a rotated/translated station must follow the documented
+// pitch * captured * yaw order and keep the station-local translation (no orbit).
+bool TestFixedStickMixedOrderPreservesTranslation() noexcept
+{
+    const Matrix4 cameraInStation =
+        Multiply(Translation(0.30F, 0.90F, -0.40F), Yaw(0.25F));
+    const Matrix4 station = YawAt(0.60F, 7.0F, 2.0F, -3.0F);
+    const double yaw = 0.40, pitch = -0.30;
+    const auto result = bfvr::stereo::ComposeD3D8FixedMountedStickCamera(
+        cameraInStation, station, yaw, pitch);
+    if (!result.has_value() ||
+        !NearlyEqual(*result, ExpectedStickPose(cameraInStation, station, yaw, pitch)))
+    {
+        return false;
+    }
+    // The translation row is the captured camera offset carried by the station
+    // rotation plus the station translation: not rotated by the stick yaw.
+    const Matrix4 cameraTranslation = Translation(
+        cameraInStation.values[3][0],
+        cameraInStation.values[3][1],
+        cameraInStation.values[3][2]);
+    const Vec3 expected = TranslationRow(Multiply(cameraTranslation, station));
+    return NearlyEqual(TranslationRow(*result), expected);
+}
+
+// Non-finite angles, a scaled (non-rigid) camera/station, and a reflected
+// (negative-determinant) station all fail closed rather than yielding a pose.
+bool TestFixedStickRejectsNonfiniteReflectedAndScale() noexcept
+{
+    const Matrix4 camera =
+        Multiply(Translation(0.20F, 1.40F, -0.50F), Yaw(0.30F));
+    const Matrix4 station = Translation(10.0F, 2.0F, -4.0F);
+    const float nan = std::nanf("");
+    if (bfvr::stereo::ComposeD3D8FixedMountedStickCamera(camera, station, nan, 0.0).has_value())
+        return false;
+    if (bfvr::stereo::ComposeD3D8FixedMountedStickCamera(
+            camera, station, 0.0, std::numeric_limits<double>::infinity()).has_value())
+        return false;
+    Matrix4 scaledCam = camera; scaledCam.values[0][0] *= 2.0F;
+    if (bfvr::stereo::ComposeD3D8FixedMountedStickCamera(scaledCam, station, 0.0, 0.0).has_value())
+        return false;
+    Matrix4 scaledStation = station; scaledStation.values[1][1] = 2.0F;
+    if (bfvr::stereo::ComposeD3D8FixedMountedStickCamera(camera, scaledStation, 0.0, 0.0).has_value())
+        return false;
+    Matrix4 reflected = station; reflected.values[0][0] = -reflected.values[0][0];
+    return !bfvr::stereo::ComposeD3D8FixedMountedStickCamera(
+        camera, reflected, 0.0, 0.0).has_value();
+}
+
+// The gate compares against the original capture (never a prior frame), so each
+// step within tolerance of the previous still rejects once the cumulative
+// translation from capture exceeds the tolerance.
+bool TestReferenceDriftCumulativeExceedsTolerance() noexcept
+{
+    const Matrix4 capture = Identity();
+    const double tolerance = 0.10;
+    const Matrix4 step1 = Translation(0.06F, 0.0F, 0.0F);
+    const Matrix4 step2 = Translation(0.12F, 0.0F, 0.0F);
+    return bfvr::stereo::IsD3D8MountedStationWithinReference(capture, step1, tolerance, 1.0) &&
+        !bfvr::stereo::IsD3D8MountedStationWithinReference(capture, step2, tolerance, 1.0);
+}
+
+// A modest translation tolerance is met exactly at an inclusive, binary-exact
+// boundary (0.0625F promoted to double equals 0.0625) and rejected just outside
+// (next representable float). A tiny principal rotation is measured without acos
+// edge loss (stable atan2).
+bool TestReferenceDriftThresholdAndTinyAngle() noexcept
+{
+    const Matrix4 capture = Identity();
+    if (!bfvr::stereo::IsD3D8MountedStationWithinReference(
+            capture, Translation(0.0625F, 0.0F, 0.0F), 0.0625, 1.0))
+        return false;
+    if (bfvr::stereo::IsD3D8MountedStationWithinReference(
+            capture, Translation(std::nextafter(0.0625F, 1.0F), 0.0F, 0.0F), 0.0625, 1.0))
+        return false;
+    // Tiny angle (1e-3 rad) is within a 0.01 rad tolerance; a slightly larger one is not.
+    if (!bfvr::stereo::IsD3D8MountedStationWithinReference(
+            capture, YawAt(1e-3F, 0.0F, 0.0F, 0.0F), 1.0, 0.01))
+        return false;
+    return !bfvr::stereo::IsD3D8MountedStationWithinReference(
+        capture, YawAt(0.02F, 0.0F, 0.0F, 0.0F), 1.0, 0.01);
+}
+
+// A principal rotation near pi is measured stably (the acos failure mode), accepted
+// just under its tolerance and rejected just over; reflected inputs and invalid
+// tolerances fail closed.
+bool TestReferenceDriftNearPiAndInvalidInputs() noexcept
+{
+    const Matrix4 capture = Identity();
+    const double pi = 3.141592653589793;
+    const Matrix4 halfTurn = YawAt(static_cast<float>(pi), 0.0F, 0.0F, 0.0F);
+    if (bfvr::stereo::IsD3D8MountedStationWithinReference(capture, halfTurn, 1.0, pi - 0.01))
+        return false;
+    if (!bfvr::stereo::IsD3D8MountedStationWithinReference(capture, halfTurn, 1.0, pi + 0.01))
+        return false;
+    const double near = pi - 1e-5;
+    const Matrix4 nearTurn = YawAt(static_cast<float>(near), 0.0F, 0.0F, 0.0F);
+    if (!bfvr::stereo::IsD3D8MountedStationWithinReference(capture, nearTurn, 1.0, near + 1e-4))
+        return false;
+    if (bfvr::stereo::IsD3D8MountedStationWithinReference(capture, nearTurn, 1.0, near - 1e-4))
+        return false;
+    // Reflected (negative-determinant) inputs are not proper rigid.
+    Matrix4 reflected = YawAt(0.30F, 0.0F, 0.0F, 0.0F);
+    reflected.values[0][0] = -reflected.values[0][0];
+    if (bfvr::stereo::IsD3D8MountedStationWithinReference(capture, reflected, 1.0, 1.0))
+        return false;
+    if (bfvr::stereo::IsD3D8MountedStationWithinReference(reflected, capture, 1.0, 1.0))
+        return false;
+    // Invalid tolerances (negative or non-finite) fail closed even for identical inputs.
+    const float nan = std::nanf("");
+    return !bfvr::stereo::IsD3D8MountedStationWithinReference(capture, capture, -0.1, 1.0) &&
+        !bfvr::stereo::IsD3D8MountedStationWithinReference(capture, capture, 1.0, -0.1) &&
+        !bfvr::stereo::IsD3D8MountedStationWithinReference(
+            capture, capture, static_cast<double>(nan), 1.0) &&
+        !bfvr::stereo::IsD3D8MountedStationWithinReference(
+            capture, capture, 1.0, static_cast<double>(nan));
+}
+
+// Builds a 3x3 rotation block as a rigid Matrix4 (identity translation).
+Matrix4 RotationFromRows(
+    float r00, float r01, float r02,
+    float r10, float r11, float r12,
+    float r20, float r21, float r22) noexcept
+{
+    Matrix4 result = Identity();
+    result.values[0][0] = r00; result.values[0][1] = r01; result.values[0][2] = r02;
+    result.values[1][0] = r10; result.values[1][1] = r11; result.values[1][2] = r12;
+    result.values[2][0] = r20; result.values[2][1] = r21; result.values[2][2] = r22;
+    return result;
+}
+
+// Reviewer regression: a captured frame N with rows [c,s,0],[s,c,0],[0,0,1]
+// (c^2+s^2=1, 2cs=0.009) conjugated with a +90deg world rotation R about
+// (1,1,0)/sqrt2 yields observed = N*R. Conjugation preserves the rotation angle,
+// so the relative drift is exactly 90deg. The stable atan2 path must measure it
+// as 90deg (an old row-normalized code underread to ~89.741deg, falsely passing a
+// 89.9deg tolerance). Expect rejection just below 90deg and acceptance just above,
+// never a blanket answer.
+bool TestReferenceDriftConjugatedFrameMeasuresNinetyDegrees() noexcept
+{
+    const double theta = 0.5 * std::asin(0.009);
+    const float c = static_cast<float>(std::cos(theta));
+    const float s = static_cast<float>(std::sin(theta));
+    const float invSqrt2 = static_cast<float>(1.0 / std::sqrt(2.0));
+    const Matrix4 captured = RotationFromRows(
+        c, s, 0.0F,
+        s, c, 0.0F,
+        0.0F, 0.0F, 1.0F);
+    const Matrix4 worldRot = RotationFromRows(
+        0.5F, 0.5F, invSqrt2,
+        0.5F, 0.5F, -invSqrt2,
+        -invSqrt2, invSqrt2, 0.0F);
+    const Matrix4 observed = Multiply(captured, worldRot);
+    const double pi = 3.141592653589793;
+    const double deg90 = pi / 2.0;
+    const double below = (89.9 / 90.0) * deg90;
+    const double above = (90.1 / 90.0) * deg90;
+    // True relative angle is 90deg: reject just under, accept just over.
+    if (bfvr::stereo::IsD3D8MountedStationWithinReference(captured, observed, 1.0, below))
+        return false;
+    return bfvr::stereo::IsD3D8MountedStationWithinReference(captured, observed, 1.0, above);
+}
+
 struct NamedTest
 {
     const char* name;
@@ -1014,6 +1253,22 @@ int main()
         {"ClampFailClosedOnInvalidInputs", TestClampFailClosedOnInvalidInputs},
         {"AnchoredMountedHeadActivationAndEyeContrast",
             TestAnchoredMountedHeadActivationAndEyeContrast},
+        {"FixedStickZeroAnglesEqualsLegacyAnchoredPose",
+            TestFixedStickZeroAnglesEqualsLegacyAnchoredPose},
+        {"FixedStickIdentityBasisYawPitchAxes",
+            TestFixedStickIdentityBasisYawPitchAxes},
+        {"FixedStickMixedOrderPreservesTranslation",
+            TestFixedStickMixedOrderPreservesTranslation},
+        {"FixedStickRejectsNonfiniteReflectedAndScale",
+            TestFixedStickRejectsNonfiniteReflectedAndScale},
+        {"ReferenceDriftCumulativeExceedsTolerance",
+            TestReferenceDriftCumulativeExceedsTolerance},
+        {"ReferenceDriftThresholdAndTinyAngle",
+            TestReferenceDriftThresholdAndTinyAngle},
+        {"ReferenceDriftNearPiAndInvalidInputs",
+            TestReferenceDriftNearPiAndInvalidInputs},
+        {"ReferenceDriftConjugatedFrameMeasuresNinetyDegrees",
+            TestReferenceDriftConjugatedFrameMeasuresNinetyDegrees},
         {"StickActivationLifecycle", TestStickActivationLifecycle},
         {"StickDisableGates", TestStickDisableGates},
         {"StickActivationRefusesStaleFocus", TestStickActivationRefusesStaleFocus},
