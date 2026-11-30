@@ -742,10 +742,11 @@ bool CloseBindingCapturesAndIgnoresLeftNoise() noexcept
         Translation(2.1F, 1.0F, -2.6F);
     steeringInput.maximumSwingRadians = 0.60F;
     bfvr::stereo::OffHandWeaponSteeringResult steering = {};
+    bool scopeSupportHeld = false;
     if (!Expect(
             !binding.TryComputeSupportedWeaponSteering(
                 steeringInput,
-                steering),
+                steering, scopeSupportHeld) && !scopeSupportHeld,
             "captured-close pistol support was allowed to steer"))
     {
         return false;
@@ -820,10 +821,11 @@ bool AuthoredBindingAllowsOnlyCurrentSupportedSteering() noexcept
         Translation(2.1F, 1.0F, -2.6F);
     steeringInput.maximumSwingRadians = 0.60F;
     bfvr::stereo::OffHandWeaponSteeringResult steering = {};
+    bool scopeSupportHeld = false;
     if (!Expect(
             binding.TryComputeSupportedWeaponSteering(
                 steeringInput,
-                steering),
+                steering, scopeSupportHeld) && scopeSupportHeld,
             "supported authored span could not steer"))
     {
         return false;
@@ -833,8 +835,50 @@ bool AuthoredBindingAllowsOnlyCurrentSupportedSteering() noexcept
     return Expect(
         !binding.TryComputeSupportedWeaponSteering(
             steeringInput,
-            steering),
+            steering, scopeSupportHeld) && !scopeSupportHeld,
         "current squeeze-up retained stale steering");
+}
+
+bool RelativeSteeringIsNeutralAtGrabAndContinuousOnRelease() noexcept
+{
+    using namespace bfvr::stereo;
+    RelativeOffHandSteeringState state = {};
+    const auto update = [&](double time, bool held, const Matrix4& gun,
+                            const Matrix4& authored, const Matrix4& tracked)
+    {
+        auto neutral = authored;
+        return UpdateRelativeOffHandSteering(state, time, held, gun, neutral,
+            tracked, kUnrestrictedOffHandWeaponSwingRadians, 1.0F);
+    };
+    const auto gun = Translation(0.0F, 0.0F, 0.0F);
+    const auto authored = Translation(0.0F, 0.0F, 0.4F);
+    const auto grip = Translation(0.12F, 0.0F, 0.4F);
+    const auto grabbed = update(1.00, true, gun, authored, grip);
+    auto turnedGun = Translation(1.0F, 2.0F, 3.0F);
+    turnedGun.values[0][0] = turnedGun.values[2][2] = 0.0F;
+    turnedGun.values[0][2] = -1.0F;
+    turnedGun.values[2][0] = 1.0F;
+    const auto carried = update(1.02, true, turnedGun,
+        Translation(1.4F, 2.0F, 3.0F), Translation(1.4F, 2.0F, 2.88F));
+    const auto steered = update(1.03, true, gun, authored, Translation(0.24F, 0.0F, 0.4F));
+    const auto release = update(1.04, false, turnedGun,
+        Translation(1.4F, 2.0F, 3.0F), Translation(2.0F, 2.0F, 3.0F));
+    const auto mid = update(1.10, false, gun, authored, grip);
+    const auto end = update(1.17, false, gun, authored, grip);
+    const auto reacquired = update(1.18, true, gun, authored, Translation(-0.12F, 0.0F, 0.4F));
+    const auto lost = update(1.50, false, gun, authored, grip);
+    return Expect(grabbed && grabbed->appliedSwingRadians < 0.001F &&
+            carried && carried->appliedSwingRadians < 0.001F,
+            "offset grab or rigid carry introduced a swing") &&
+        Expect(steered && steered->appliedSwingRadians > 0.20F &&
+            steered->gunWorld.values[2][0] > 0.0F,
+            "relative support motion did not steer toward the moving grip") &&
+        Expect(release && std::fabs(release->appliedSwingRadians - steered->appliedSwingRadians) < 0.001F &&
+            release->gunWorld.values[3][0] == 1.0F && release->gunWorld.values[3][2] == 3.0F,
+            "release snapped or moved the live pivot") &&
+        Expect(mid && std::fabs(mid->appliedSwingRadians - 0.5F * steered->appliedSwingRadians) < 0.001F &&
+            !end && reacquired && reacquired->appliedSwingRadians < 0.001F && !lost,
+            "release did not decay, reacquire neutral, or clear after a discontinuity");
 }
 
 bool ToggleGripReleasesOnlyOnNextPress() noexcept
@@ -928,10 +972,11 @@ bool SoldierSteeringFrameUsesTrackedGripAndRejectsPistol() noexcept
     input.leftHandFromRightHand =
         support.leftHandFromRightHand;
     input.maximumSwingRadians = 0.60F;
+    bool supportHeld = false;
     const auto rifle =
         bfvr::TryComputeBFSoldierOffHandWeaponSteering(
             binding,
-            input);
+            input, supportHeld);
     if (!Expect(
             rifle.has_value() &&
                 std::fabs(
@@ -946,7 +991,7 @@ bool SoldierSteeringFrameUsesTrackedGripAndRejectsPistol() noexcept
     return Expect(
         !bfvr::TryComputeBFSoldierOffHandWeaponSteering(
              binding,
-             input).has_value(),
+             input, supportHeld).has_value() && !supportHeld,
         "soldier steering frame accepted pistol mode");
 }
 
@@ -1385,6 +1430,7 @@ int main()
         CapturedClosePoseIsNoJumpAndFollowsRightHand() &&
         CloseBindingCapturesAndIgnoresLeftNoise() &&
         AuthoredBindingAllowsOnlyCurrentSupportedSteering() &&
+        RelativeSteeringIsNeutralAtGrabAndContinuousOnRelease() &&
         ToggleGripReleasesOnlyOnNextPress() &&
         SoldierSteeringFrameUsesTrackedGripAndRejectsPistol() &&
         SteeringUsesFixedPivotAndFullDirectionalSwing() &&

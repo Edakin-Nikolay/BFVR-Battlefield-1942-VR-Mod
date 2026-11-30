@@ -2,6 +2,7 @@
 
 #include "stereo/StereoMath.h"
 
+#include <array>
 #include <optional>
 
 namespace bfvr::stereo
@@ -33,6 +34,27 @@ ComputeBoundedOffHandWeaponSteering(
     const Matrix4& predictedSupportWorld,
     const Matrix4& trackedLeftHandWorld,
     float maximumSwingRadians,
+    float worldUnitsPerMetre) noexcept;
+
+struct RelativeOffHandSteeringState
+{
+    std::array<float, 3> neutralLocal = {};
+    std::array<float, 3> lastTrackedLocal = {};
+    double lastTime = 0.0;
+    double releaseTime = 0.0;
+    float lastAngle = 0.0F;
+    bool active = false;
+    bool releasing = false;
+};
+
+// Capture a neutral support ray in the unsteered gun frame; only subsequent
+// relative motion steers. Release decays the last swing about the live pivot.
+// When held, predictedSupportWorld is updated with the effective neutral ray
+// so scope entry can reuse it. A release tail is not scoped support.
+[[nodiscard]] std::optional<OffHandWeaponSteeringResult> UpdateRelativeOffHandSteering(
+    RelativeOffHandSteeringState& state, double timeSeconds, bool held,
+    const Matrix4& gunWorld, Matrix4& predictedSupportWorld,
+    const Matrix4& trackedSupportWorld, float maximumSwingRadians,
     float worldUnitsPerMetre) noexcept;
 
 } // namespace bfvr::stereo

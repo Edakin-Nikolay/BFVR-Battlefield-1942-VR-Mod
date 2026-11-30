@@ -120,6 +120,25 @@ Matrix4 MakeRowVectorAxisRotation(
     return result;
 }
 
+std::array<float, 3> PointInGunFrame(const Matrix4& point, const Matrix4& gun) noexcept
+{
+    const Direction delta = {point.values[3][0] - gun.values[3][0],
+        point.values[3][1] - gun.values[3][1], point.values[3][2] - gun.values[3][2]};
+    std::array<float, 3> local = {};
+    for (std::size_t i = 0; i < local.size(); ++i)
+        local[i] = Dot(delta, {gun.values[i][0], gun.values[i][1], gun.values[i][2]});
+    return local;
+}
+
+Matrix4 SupportPointWorld(const std::array<float, 3>& local, const Matrix4& gun) noexcept
+{
+    Matrix4 point = gun;
+    for (std::size_t i = 0; i < local.size(); ++i)
+        for (std::size_t j = 0; j < local.size(); ++j)
+            point.values[3][i] += local[j] * gun.values[j][i];
+    return point;
+}
+
 } // namespace
 
 std::optional<OffHandWeaponSteeringResult>
@@ -190,7 +209,10 @@ ComputeBoundedOffHandWeaponSteering(
 
     const float cosine =
         std::clamp(Dot(authored, tracked), -1.0F, 1.0F);
-    const float requestedAngle = std::acos(cosine);
+    Direction axis = Cross(authored, tracked);
+    // A dot product near one loses precision. The cross product keeps a
+    // neutral grab neutral instead of producing a spurious sub-degree swing.
+    const float requestedAngle = std::atan2(Length(axis), cosine);
     if (!std::isfinite(requestedAngle))
     {
         return std::nullopt;
@@ -216,7 +238,6 @@ ComputeBoundedOffHandWeaponSteering(
             0.0F};
     }
 
-    Direction axis = Cross(authored, tracked);
     if (!Normalize(axis, kDirectionEpsilon))
     {
         if (cosine > 0.0F)
@@ -267,6 +288,72 @@ ComputeBoundedOffHandWeaponSteering(
                   requestedAngle,
                   appliedAngle})
         : std::nullopt;
+}
+
+std::optional<OffHandWeaponSteeringResult> UpdateRelativeOffHandSteering(
+    RelativeOffHandSteeringState& state, const double timeSeconds, const bool held,
+    const Matrix4& gunWorld, Matrix4& predictedSupportWorld,
+    const Matrix4& trackedSupportWorld, const float maximumSwingRadians,
+    const float worldUnitsPerMetre) noexcept
+{
+    constexpr double kReleaseSeconds = 0.12;
+    if (!std::isfinite(timeSeconds) || timeSeconds <= 0.0 || !IsFinite(gunWorld) ||
+        !IsFinite(predictedSupportWorld) || !IsFinite(trackedSupportWorld) ||
+        !std::isfinite(worldUnitsPerMetre) || worldUnitsPerMetre <= 0.0F)
+    {
+        state = {};
+        return std::nullopt;
+    }
+    // Do not carry a correction across a tracking/callback discontinuity.
+    if (timeSeconds < state.lastTime || timeSeconds - state.lastTime > kReleaseSeconds)
+        state = {};
+    state.lastTime = timeSeconds;
+    if (!held && state.active && !state.releasing)
+    {
+        state.releaseTime = timeSeconds;
+        state.releasing = true;
+    }
+    if (state.releasing && (state.lastAngle <= 0.0F ||
+            timeSeconds - state.releaseTime >= kReleaseSeconds))
+        state = {.lastTime = timeSeconds};
+    if (!state.active && !held)
+        return std::nullopt;
+
+    const auto trackedLocal = PointInGunFrame(trackedSupportWorld, gunWorld);
+    const auto authoredLocal = PointInGunFrame(predictedSupportWorld, gunWorld);
+    if (!state.active)
+    {
+        Direction neutral = {trackedLocal[0], trackedLocal[1], trackedLocal[2]};
+        if (!Normalize(neutral, 0.05F * worldUnitsPerMetre))
+            return std::nullopt;
+        state.neutralLocal = {neutral.x, neutral.y, neutral.z};
+        state.active = true;
+    }
+    const float span = Length({authoredLocal[0], authoredLocal[1], authoredLocal[2]});
+    const auto neutralPoint = SupportPointWorld({state.neutralLocal[0] * span,
+        state.neutralLocal[1] * span, state.neutralLocal[2] * span}, gunWorld);
+    if (state.releasing)
+    {
+        const float t = static_cast<float>((timeSeconds - state.releaseTime) / kReleaseSeconds);
+        const float remaining = 1.0F - t * t * (3.0F - 2.0F * t);
+        return ComputeBoundedOffHandWeaponSteering(gunWorld, neutralPoint,
+            SupportPointWorld(state.lastTrackedLocal, gunWorld),
+            std::min(maximumSwingRadians, state.lastAngle * remaining), worldUnitsPerMetre);
+    }
+
+    auto result = ComputeBoundedOffHandWeaponSteering(gunWorld, neutralPoint,
+        trackedSupportWorld, maximumSwingRadians, worldUnitsPerMetre);
+    if (result)
+    {
+        state.lastTrackedLocal = trackedLocal;
+        state.lastAngle = result->appliedSwingRadians;
+        predictedSupportWorld = neutralPoint;
+    }
+    else
+    {
+        state.lastAngle = 0.0F;
+    }
+    return result;
 }
 
 } // namespace bfvr::stereo
