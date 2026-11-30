@@ -1,5 +1,6 @@
 #include "stereo/MountedCameraMath.h"
 #include "stereo/MountedStickCameraPolicy.h"
+#include "stereo/MountedStickFrameGate.h"
 #include "stereo/StereoMath.h"
 
 #include <cmath>
@@ -18,6 +19,14 @@ using bfvr::stereo::MountedStickCameraLimits;
 using bfvr::stereo::MountedStickCameraOutput;
 using bfvr::stereo::MountedStickCameraState;
 using bfvr::stereo::StepMountedStickCameraPolicy;
+using bfvr::stereo::MountedStickFrameDecision;
+using bfvr::stereo::MountedStickFrameEvidence;
+using bfvr::stereo::MountedStickFrameGateState;
+using bfvr::stereo::BeginMountedStickFrame;
+using bfvr::stereo::CheckMountedStickFrame;
+using bfvr::stereo::VetoMountedStickFrame;
+using bfvr::stereo::FinalizeMountedStickFrame;
+using bfvr::stereo::ClearMountedStickFrame;
 
 constexpr float kTolerance = 0.0001F;
 constexpr float kHalfPi = 1.57079632679F;
@@ -1214,6 +1223,189 @@ bool TestReferenceDriftConjugatedFrameMeasuresNinetyDegrees() noexcept
     return bfvr::stereo::IsD3D8MountedStationWithinReference(captured, observed, 1.0, above);
 }
 
+// --- Mounted stick frame gate deterministic tests -------------------------
+// Pure, single-owner no-runtime gate for ONE XR frame request. Only the public
+// functions and the decision enum are observed; no internal state is read and no
+// GPU/UI publish, pose coherence, or comfort is modeled or claimed.
+
+MountedStickFrameEvidence FrameEvidence(std::uint64_t gen, bool complete) noexcept
+{
+    MountedStickFrameEvidence evidence{};
+    evidence.seatGeneration = gen;
+    evidence.poseComplete = complete;
+    return evidence;
+}
+
+// Observed first query then repeated/alternating queries and vetoes choose the
+// same decision Begin selected; Native never upgrades to Experimental even when a
+// veto later supplies eligible proof.
+bool TestMountedStickFrameQueriesRepeatAndAlternateSameDecision() noexcept
+{
+    // Native: no seat-valid complete pose; stays Native across Check and Veto.
+    MountedStickFrameGateState native{};
+    if (BeginMountedStickFrame(native, 3, FrameEvidence(5, false)) !=
+        MountedStickFrameDecision::Native)
+        return false;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (CheckMountedStickFrame(native, 3) !=
+            MountedStickFrameDecision::Native)
+            return false;
+        // A veto with now-eligible proof must NOT upgrade a Native request.
+        if (VetoMountedStickFrame(native, 3, FrameEvidence(5, true)) !=
+            MountedStickFrameDecision::Native)
+            return false;
+    }
+    // Experimental: complete pose on a real seat stays Experimental while proof holds.
+    MountedStickFrameGateState experimental{};
+    if (BeginMountedStickFrame(experimental, 3, FrameEvidence(7, true)) !=
+        MountedStickFrameDecision::Experimental)
+        return false;
+    for (int i = 0; i < 3; ++i)
+    {
+        if (CheckMountedStickFrame(experimental, 3) !=
+            MountedStickFrameDecision::Experimental)
+            return false;
+        if (VetoMountedStickFrame(experimental, 3, FrameEvidence(7, true)) !=
+            MountedStickFrameDecision::Experimental)
+            return false;
+    }
+    return true;
+}
+
+// Loss of same-seat validity (seat generation 0) after the first experimental
+// cull latches Discard; the latch persists even when the proof recovers, and
+// Check and Finalize observe the latched Discard (a non-publish decision).
+bool TestMountedStickFrameExperimentalSeatLossLatchesDiscard() noexcept
+{
+    MountedStickFrameGateState s{};
+    if (BeginMountedStickFrame(s, 4, FrameEvidence(7, true)) !=
+        MountedStickFrameDecision::Experimental)
+        return false;
+    // Seat lost: veto latches Discard.
+    if (VetoMountedStickFrame(s, 4, FrameEvidence(0, true)) !=
+        MountedStickFrameDecision::Discard)
+        return false;
+    // Proof recovers (same seat, complete) but the latch holds.
+    if (VetoMountedStickFrame(s, 4, FrameEvidence(7, true)) !=
+        MountedStickFrameDecision::Discard)
+        return false;
+    if (CheckMountedStickFrame(s, 4) != MountedStickFrameDecision::Discard)
+        return false;
+    // Finalize returns the latched Discard and one-shots the request.
+    if (FinalizeMountedStickFrame(s, 4, FrameEvidence(7, true)) !=
+        MountedStickFrameDecision::Discard)
+        return false;
+    return CheckMountedStickFrame(s, 4) == MountedStickFrameDecision::Inactive;
+}
+
+// Strict final fresh proof: even with no prior explicit veto, Finalize re-checks
+// proof and discards an experimental request for any lost-proof variant.
+bool TestMountedStickFrameFinalRejectsLostProofWithoutPriorVeto() noexcept
+{
+    // Seat-zeroed is already latched by the veto path; the distinct missing rechecks
+    // are a replaced (different nonzero) seat and same-seat-incomplete.
+    const MountedStickFrameEvidence lost[] = {
+        FrameEvidence(0, true),   // seat zeroed
+        FrameEvidence(11, true),  // seat replaced (different nonzero)
+        FrameEvidence(7, false),  // same seat, pose incomplete
+    };
+    for (const auto& proof : lost)
+    {
+        MountedStickFrameGateState s{};
+        if (BeginMountedStickFrame(s, 9, FrameEvidence(7, true)) !=
+            MountedStickFrameDecision::Experimental)
+            return false;
+        if (FinalizeMountedStickFrame(s, 9, proof) !=
+            MountedStickFrameDecision::Discard)
+            return false;
+    }
+    // Inactive state authorizes nothing: Check and Finalize return Inactive.
+    MountedStickFrameGateState idle{};
+    if (CheckMountedStickFrame(idle, 1) != MountedStickFrameDecision::Inactive)
+        return false;
+    if (FinalizeMountedStickFrame(idle, 1, FrameEvidence(7, true)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    return true;
+}
+
+// Mismatched sequence (stale/duplicate check/veto/finalize) never authorizes:
+// only a matching Finalize of an active Native/Experimental returns a publish
+// decision; mismatched or inactive calls return Inactive, and finalize is one-shot.
+bool TestMountedStickFrameMismatchedSequenceDoesNotAuthorize() noexcept
+{
+    MountedStickFrameGateState s{};
+    if (BeginMountedStickFrame(s, 5, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Native)
+        return false;
+    // Mismatched (wrong/older/newer) sequences never authorize publication.
+    if (CheckMountedStickFrame(s, 6) != MountedStickFrameDecision::Inactive)
+        return false;
+    if (VetoMountedStickFrame(s, 4, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    if (FinalizeMountedStickFrame(s, 6, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    // Matching finalize authorizes publication exactly once.
+    if (FinalizeMountedStickFrame(s, 5, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Native)
+        return false;
+    // One-shot: after finalize the active request is gone.
+    return CheckMountedStickFrame(s, 5) == MountedStickFrameDecision::Inactive &&
+        FinalizeMountedStickFrame(s, 5, FrameEvidence(0, false)) ==
+            MountedStickFrameDecision::Inactive;
+}
+
+// Higher sequence reopens after an explicit Clear; the preserved high water prevents
+// reopening with the same or older sequence; a clean newer request with fresh
+// independent evidence works; an early Begin while still active is rejected and
+// does not mutate the live request.
+bool TestMountedStickFrameHigherSequenceReopensAndNoReopen() noexcept
+{
+    MountedStickFrameGateState s{};
+    if (BeginMountedStickFrame(s, 2, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Native)
+        return false;
+    // Exercise Clear explicitly on the active request (does not reset high water).
+    ClearMountedStickFrame(s);
+    if (CheckMountedStickFrame(s, 2) != MountedStickFrameDecision::Inactive)
+        return false;
+    // High water preserved: same or prior sequence cannot reopen.
+    if (BeginMountedStickFrame(s, 2, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    if (BeginMountedStickFrame(s, 1, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    // Higher sequence starts a clean, independent experimental request.
+    if (BeginMountedStickFrame(s, 4, FrameEvidence(9, true)) !=
+        MountedStickFrameDecision::Experimental)
+        return false;
+    // Early Begin while still active is rejected and does not mutate the live one.
+    if (BeginMountedStickFrame(s, 7, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    // Stale veto/finalize on the wrong (prior) sequence do not mutate it.
+    if (VetoMountedStickFrame(s, 2, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    if (FinalizeMountedStickFrame(s, 2, FrameEvidence(0, false)) !=
+        MountedStickFrameDecision::Inactive)
+        return false;
+    if (CheckMountedStickFrame(s, 4) !=
+        MountedStickFrameDecision::Experimental)
+        return false;
+    // Fresh finalize on the matching sequence authorizes once, then the request is gone.
+    if (FinalizeMountedStickFrame(s, 4, FrameEvidence(9, true)) !=
+        MountedStickFrameDecision::Experimental)
+        return false;
+    return CheckMountedStickFrame(s, 4) == MountedStickFrameDecision::Inactive &&
+        FinalizeMountedStickFrame(s, 4, FrameEvidence(9, true)) ==
+            MountedStickFrameDecision::Inactive;
+}
+
 struct NamedTest
 {
     const char* name;
@@ -1277,6 +1469,16 @@ int main()
         {"StickIntegrationUnitsAndClamp", TestStickIntegrationUnitsAndClamp},
         {"StickRejectionHoldsHeading", TestStickRejectionHoldsHeading},
         {"StickDeadzoneAndReleaseHold", TestStickDeadzoneAndReleaseHold},
+        {"MountedStickFrameQueriesRepeatAndAlternateSameDecision",
+            TestMountedStickFrameQueriesRepeatAndAlternateSameDecision},
+        {"MountedStickFrameExperimentalSeatLossLatchesDiscard",
+            TestMountedStickFrameExperimentalSeatLossLatchesDiscard},
+        {"MountedStickFrameFinalRejectsLostProofWithoutPriorVeto",
+            TestMountedStickFrameFinalRejectsLostProofWithoutPriorVeto},
+        {"MountedStickFrameMismatchedSequenceDoesNotAuthorize",
+            TestMountedStickFrameMismatchedSequenceDoesNotAuthorize},
+        {"MountedStickFrameHigherSequenceReopensAndNoReopen",
+            TestMountedStickFrameHigherSequenceReopensAndNoReopen},
     };
 
     bool failed = false;
