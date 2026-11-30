@@ -1,5 +1,6 @@
 #include "openxr/OpenXRHaptics.h"
 #include "openxr/OpenXRHapticOutput.h"
+#include "stereo/DominantHandMath.h"
 
 #include <array>
 #include <cstdio>
@@ -45,6 +46,17 @@ int main()
     const bool rightMapped = rightApplied && g_callCount == 1 &&
         g_paths[0] == userPaths[1];
     g_callCount = 0;
+    const bool leftApplied = bfvr::ApplyOpenXRHapticOutput(
+        CaptureHaptic,
+        (XrSession)1,
+        (XrAction)2,
+        userPaths,
+        true,
+        bfvr::OpenXRHapticEvent::Shot,
+        bfvr::stereo::DominantHandMask(true));
+    const bool leftMapped = leftApplied && g_callCount == 1 &&
+        g_paths[0] == userPaths[0];
+    g_callCount = 0;
     const bool bothApplied = bfvr::ApplyOpenXRHapticOutput(
         CaptureHaptic,
         (XrSession)1,
@@ -64,7 +76,9 @@ int main()
         false,
         bfvr::OpenXRHapticEvent::Hover,
         bfvr::kOpenXRHapticHandRight) && g_callCount == 0;
-    const bool passed = rightMapped && bothMapped && disabled &&
+    const bool passed = rightMapped && leftMapped && bothMapped && disabled &&
+        bfvr::stereo::DominantHandMask(false) == bfvr::kOpenXRHapticHandRight &&
+        bfvr::stereo::DominantHandMask(true) == bfvr::kOpenXRHapticHandLeft &&
         hover.amplitude > 0.0F &&
         hover.amplitude < shot.amplitude &&
         shot.amplitude < death.amplitude &&

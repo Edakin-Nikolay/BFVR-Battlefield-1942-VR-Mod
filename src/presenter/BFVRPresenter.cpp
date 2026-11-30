@@ -5,6 +5,7 @@
 #include "presenter/KillSoundPlayer.h"
 #include "presenter/SharedTextureConsumer.h"
 #include "settings/UserSettings.h"
+#include "stereo/DominantHandMath.h"
 #include "stereo/ComfortVignette.h"
 #include "../BFVRVersion.h"
 
@@ -660,6 +661,7 @@ int RunPresenter(
     bool deathCameraComfortEnabled = true;
     bool keepHudUpright = true;
     bool killSoundEnabled = true;
+    std::uint32_t dominantHapticMask = bfvr::kOpenXRHapticHandRight;
     auto consumeSequence = [&]()
     {
         // The producer publishes these pixels/metadata before frameSequence
@@ -680,7 +682,7 @@ int RunPresenter(
         {
             (void)presentation.ApplyHapticFeedback(
                 bfvr::OpenXRHapticEvent::Hover,
-                bfvr::kOpenXRHapticHandRight);
+                dominantHapticMask);
         }
         nativeMenuHoverActive = nativeMenuHovered;
         const bool frameDepthValid = InterlockedCompareExchange(
@@ -1023,6 +1025,8 @@ int RunPresenter(
                 settings.deathCameraComfortEnabled;
             keepHudUpright = settings.keepHudUpright;
             killSoundEnabled = settings.killSoundEnabled;
+            dominantHapticMask = bfvr::stereo::DominantHandMask(
+                settings.dominantHand == bfvr::settings::DominantHand::Left);
             nextComfortSettingsPollAt = now + 250;
         }
         killSoundPlayer.Poll();
@@ -1114,7 +1118,7 @@ int RunPresenter(
                 &block->hapticShotRightSequence,
                 consumedShotRightSequence,
                 bfvr::OpenXRHapticEvent::Shot,
-                bfvr::kOpenXRHapticHandRight);
+                dominantHapticMask);
             consumeHapticCounter(
                 &block->hapticShotBothSequence,
                 consumedShotBothSequence,
@@ -1129,7 +1133,7 @@ int RunPresenter(
                 &block->hapticNativeMenuHoverSequence,
                 consumedNativeMenuHoverSequence,
                 bfvr::OpenXRHapticEvent::Hover,
-                bfvr::kOpenXRHapticHandRight);
+                dominantHapticMask);
             if (frame.mapToggleRequested)
             {
                 DWORD errorCode = ERROR_SUCCESS;

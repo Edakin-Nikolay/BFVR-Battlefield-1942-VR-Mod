@@ -1697,7 +1697,8 @@ public:
                     IsOpenXRMapActionPressed(
                         publicFrameState.controllerInput.hands[0].menuPressed,
                         publicFrameState.controllerInput.hands[1].menuPressed),
-                    publicFrameState.controllerInput.hands[1].secondaryPressed});
+                    publicFrameState.controllerInput.hands[
+                        quickMenu.DominantControllerIndex()].secondaryPressed});
         publicFrameState.mapToggleRequested =
             shortcuts.mapToggleRequested;
         controllerRecenterPending =

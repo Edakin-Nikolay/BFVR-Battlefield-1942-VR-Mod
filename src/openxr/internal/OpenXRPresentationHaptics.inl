@@ -20,7 +20,7 @@ void UpdateQuickMenuAndHoverHaptics(
     {
         (void)ApplyHapticFeedback(
             OpenXRHapticEvent::Hover,
-            kOpenXRHapticHandRight);
+            1U << quickMenu.DominantControllerIndex());
     }
     lastHapticHoverTarget = target;
 }

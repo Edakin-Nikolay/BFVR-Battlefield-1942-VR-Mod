@@ -84,6 +84,7 @@ public:
     [[nodiscard]] bool IsReady() const noexcept;
     [[nodiscard]] std::uint64_t HapticHoverTarget() const noexcept;
     [[nodiscard]] bool ControllerHapticsEnabled() const noexcept;
+    [[nodiscard]] std::uint32_t DominantControllerIndex() const noexcept;
     void Shutdown();
 
 private:

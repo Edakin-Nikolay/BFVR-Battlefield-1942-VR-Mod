@@ -1,4 +1,5 @@
 #include "openxr/OpenXRQuickMenu.h"
+#include "stereo/DominantHandMath.h"
 
 #include <algorithm>
 #include <array>
@@ -395,7 +396,9 @@ void OpenXRQuickMenu::Update(
     input.shouldRender = frame.shouldRender;
     input.headTracked = frame.headPoseValid && frame.headPoseTracked;
     input.headPose = ToPose(frame.headPose);
-    const OpenXRControllerHandState& right = frame.controllerInput.hands[1];
+    // Existing input field names describe roles, not physical handedness.
+    const OpenXRControllerHandState& right =
+        frame.controllerInput.hands[DominantControllerIndex()];
     input.rightPrimaryHeld = right.primaryPressed;
     input.menuPointerSmoothingEnabled = menuPointerSmoothingEnabled_;
     input.rightGripTracked = right.gripActive &&
@@ -891,6 +894,14 @@ bool OpenXRQuickMenu::ControllerHapticsEnabled() const noexcept
     return userSettingsRuntime_ == nullptr ||
         settings::DecodeUserSettings(userSettingsRuntime_->Current())
             .controllerHapticsEnabled;
+}
+
+std::uint32_t OpenXRQuickMenu::DominantControllerIndex() const noexcept
+{
+    const auto hand = userSettingsRuntime_ == nullptr
+        ? settings::DominantHand::Right
+        : settings::DecodeUserSettings(userSettingsRuntime_->Current()).dominantHand;
+    return stereo::DominantHandIndex(hand == settings::DominantHand::Left);
 }
 
 bool OpenXRQuickMenu::GetMirrorState(
