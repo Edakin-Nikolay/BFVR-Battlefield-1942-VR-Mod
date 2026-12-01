@@ -33,6 +33,7 @@
 #include "presenter/SharedPresentationProtocol.h"
 #include "settings/UserSettings.h"
 #include "client/internal/D3D8MountedCallbackTrace.h"
+#include "client/internal/D3D8RetainedMenuColorPolicy.h"
 
 #include "stereo/D3D8DrawPolicy.h"
 #include "stereo/D3D8FirstPersonArmPolicy.h"
@@ -1508,8 +1509,13 @@ FrameMirrorResult MirrorDrawIntoFrame(
 
 bool CompletePresentationFrame(void* device)
 {
-    const bool completed = FinalizeFrameTargets(device);
+    // Owner completion seam: bind the drain to the exact presentation request and
+    // emit at most one bounded phase summary before the next request is opened.
     const LONG sequence = g_runtimeRenderRequest.sequence;
+    g_renderViewPoseHook.DrainMountedPhaseShadow(
+        sequence,
+        g_callbacks.appendLog);
+    const bool completed = FinalizeFrameTargets(device);
     if (bfvr::IsD3D8RuntimeDiagnosticsEnabled(g_runtimeDiagnostics))
     {
         const LONG worldDraws = InterlockedCompareExchange(
@@ -2588,6 +2594,9 @@ bool ReconcileLifecyclePresentationSizeFromTranslator()
 
 void RemoveHooks()
 {
+    // Retirement is atomic-only and must precede every hook removal; the phase
+    // shadow then yields no evidence for the rest of this process.
+    g_renderViewPoseHook.RetireMountedPhaseShadow();
     bfvr::StopD3D8FirstPersonPartContext();
     g_playerVrMotionFilter.DisableAndRemove();
     g_renderViewPoseHook.DisableAndRemove();
@@ -2756,6 +2765,11 @@ bool InstallHooks()
             (void)bfvr::StartD3D8FirstPersonPartContext(
                 reinterpret_cast<void*>(g_gameImageBegin),
                 AppendPresentationLog);
+            if (continuousPresentation && !g_offlinePresentation)
+            {
+                g_renderViewPoseHook.ArmMountedPhaseShadow(
+                    g_record.deviceThreadId);
+            }
         }
     }
     if (!auxiliaryHooksReady)

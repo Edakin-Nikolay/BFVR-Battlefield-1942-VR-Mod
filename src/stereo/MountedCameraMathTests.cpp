@@ -1,4 +1,6 @@
 #include "stereo/MountedCameraMath.h"
+#include "client/internal/D3D8MountedShadowEpoch.h"
+#include "client/internal/D3D8MountedPhaseShadow.h"
 #include "stereo/MountedStickCameraPolicy.h"
 #include "stereo/MountedStickFrameGate.h"
 #include "stereo/MountedStickRequestCoordinator.h"
@@ -8,6 +10,7 @@
 #include <cstdio>
 #include <cstdint>
 #include <limits>
+#include <thread>
 
 namespace
 {
@@ -1410,6 +1413,213 @@ bool TestMountedStickFrameHigherSequenceReopensAndNoReopen() noexcept
             MountedStickFrameDecision::Inactive;
 }
 
+bool TestMountedShadowEpochResetFence() noexcept
+{
+    bfvr::D3D8MountedShadowEpoch fence;
+    const auto first = fence.OpenEpoch();
+    if (first != 1 || !fence.IsOpen(first) || fence.IsOpen(0))
+        return false;
+    fence.BeginReset();
+    if (fence.OpenEpoch() != 0 || fence.IsOpen(first))
+        return false;
+    fence.BeginReset();
+    fence.EndReset();
+    if (fence.OpenEpoch() != 0)
+        return false;
+    fence.EndReset();
+    const auto reopened = fence.OpenEpoch();
+    if (reopened <= first || !fence.IsOpen(reopened) || fence.IsOpen(first))
+        return false;
+
+    // Deterministic foreign Begin/End interleaving: an owner snapshot cannot
+    // commit after invalidation, and overlapping reset count keeps it closed.
+    std::uint64_t ownerEpoch = reopened;
+    std::thread foreign([&] { fence.BeginReset(); });
+    foreign.join();
+    if (fence.IsOpen(ownerEpoch))
+        return false;
+    fence.BeginReset();
+    fence.EndReset();
+    if (fence.OpenEpoch() != 0)
+        return false;
+    fence.EndReset();
+    if (fence.OpenEpoch() == 0)
+        return false;
+
+    fence.BeginReset();
+    fence.Retire();
+    fence.EndReset();
+    return fence.OpenEpoch() == 0 && !fence.IsOpen(ownerEpoch);
+}
+
+bool TestMountedPhaseShadow() noexcept
+{
+    using Shadow = bfvr::D3D8MountedPhaseShadow;
+    constexpr Shadow::ThreadId owner = 11;
+    constexpr Shadow::ThreadId foreign = 12;
+    Shadow shadow;
+    Shadow::Summary summary = {};
+
+    // Default-off and unregistered paths ignore every call.
+    shadow.Open(1, 10, owner);
+    shadow.NoteCull(1, 10, true, owner);
+    shadow.NoteSetter(1, 10, true, owner);
+    if (shadow.Armed() || shadow.TakeSummary(1, 10, owner, summary))
+        return false;
+
+    shadow.Arm(true, owner);
+    if (!shadow.Armed())
+        return false;
+
+    // Unknown epoch and foreign opens/observations never commit.
+    shadow.Open(0, 10, owner);
+    shadow.Open(1, 10, foreign);
+    shadow.NoteCull(1, 10, true, foreign);
+    shadow.NoteSetter(1, 10, true, foreign);
+    if (shadow.TakeSummary(1, 10, owner, summary) ||
+        shadow.TakeSummary(1, 10, foreign, summary))
+        return false;
+
+    // Owner request: expected cull-then-setter order, duplicates drop.
+    shadow.Open(1, 10, owner);
+    shadow.NoteCull(1, 10, true, owner);
+    shadow.NoteCull(1, 10, true, owner);
+    shadow.NoteSetter(1, 10, true, owner);
+    shadow.NoteSetter(1, 10, true, owner);
+    if (!shadow.TakeSummary(1, 10, owner, summary))
+        return false;
+    const std::uint16_t expectedOrder = static_cast<std::uint16_t>(
+        Shadow::kCullSeen | Shadow::kCullValid |
+        Shadow::kSetterSeen | Shadow::kSetterValid | Shadow::kOccupiedSeen);
+    if (summary.ordinal != 1 ||
+        summary.cullOrdinal != 1 ||
+        summary.setterOrdinal != 2 ||
+        summary.flags != expectedOrder ||
+        shadow.TakeSummary(1, 10, owner, summary))
+        return false;
+
+    // Dedicated first-invalid/later-valid cases: the first observation keeps its
+    // order/validity; any later occupied setter supplies relevance only.
+    shadow.Open(1, 11, owner);
+    shadow.NoteSetter(1, 11, false, owner);
+    shadow.NoteSetter(1, 11, true, owner);
+    if (!shadow.TakeSummary(1, 11, owner, summary))
+        return false;
+    const std::uint16_t invalidFirstSetter = static_cast<std::uint16_t>(
+        Shadow::kSetterSeen | Shadow::kOccupiedSeen |
+        Shadow::kSetterBeforeCull | Shadow::kCullMissing);
+    if (summary.ordinal != 2 ||
+        summary.cullOrdinal != 0 ||
+        summary.setterOrdinal != 3 ||
+        summary.flags != invalidFirstSetter)
+        return false;
+
+    shadow.Open(1, 12, owner);
+    shadow.NoteCull(1, 12, false, owner);
+    shadow.NoteCull(1, 12, true, owner);
+    shadow.NoteSetter(1, 12, true, owner);
+    if (!shadow.TakeSummary(1, 12, owner, summary))
+        return false;
+    const std::uint16_t invalidFirstCull = static_cast<std::uint16_t>(
+        Shadow::kCullSeen | Shadow::kSetterSeen |
+        Shadow::kSetterValid | Shadow::kOccupiedSeen);
+    if (summary.ordinal != 3 ||
+        summary.cullOrdinal != 4 ||
+        summary.setterOrdinal != 5 ||
+        summary.flags != invalidFirstCull)
+        return false;
+
+    // Setter-first order remains explicit.
+    shadow.Open(1, 13, owner);
+    shadow.NoteSetter(1, 13, true, owner);
+    shadow.NoteCull(1, 13, true, owner);
+    if (!shadow.TakeSummary(1, 13, owner, summary))
+        return false;
+    const std::uint16_t setterFirst = static_cast<std::uint16_t>(
+        Shadow::kCullSeen | Shadow::kCullValid |
+        Shadow::kSetterSeen | Shadow::kSetterValid |
+        Shadow::kOccupiedSeen | Shadow::kSetterBeforeCull);
+    if (summary.ordinal != 4 || summary.flags != setterFirst)
+        return false;
+
+    // Summary is bound to the exact presentation request sequence.
+    shadow.Open(1, 14, owner);
+    shadow.NoteCull(1, 14, true, owner);
+    shadow.NoteSetter(1, 14, true, owner);
+    if (shadow.TakeSummary(1, 13, owner, summary) ||
+        shadow.TakeSummary(1, 15, owner, summary) ||
+        !shadow.TakeSummary(1, 14, owner, summary) ||
+        summary.ordinal != 5)
+        return false;
+
+    // Duplicate/stale opens in the same epoch are rejected.
+    shadow.Open(1, 15, owner);
+    shadow.NoteSetter(1, 15, true, owner);
+    shadow.Open(1, 15, owner);
+    shadow.Open(1, 14, owner);
+    shadow.NoteCull(1, 15, true, owner);
+    if (!shadow.TakeSummary(1, 15, owner, summary))
+        return false;
+    if (summary.ordinal != 6 ||
+        summary.cullOrdinal != 11 ||
+        summary.setterOrdinal != 10 ||
+        summary.flags != setterFirst)
+        return false;
+
+    // A new epoch may reuse the same request sequence.
+    shadow.Open(2, 15, owner);
+    shadow.NoteSetter(2, 15, true, owner);
+    if (!shadow.TakeSummary(2, 15, owner, summary) ||
+        summary.ordinal != 7)
+        return false;
+
+    // Reset invalidation/overlap vetoes old observations but not the frame.
+    shadow.Open(2, 16, owner);
+    shadow.NoteCull(2, 16, true, owner);
+    shadow.NoteSetter(2, 16, true, owner);
+    if (shadow.TakeSummary(3, 16, owner, summary) ||
+        shadow.TakeSummary(0, 16, owner, summary))
+        return false;
+    shadow.Open(3, 17, owner);
+    shadow.NoteSetter(3, 17, true, owner);
+    if (!shadow.TakeSummary(3, 17, owner, summary) ||
+        summary.ordinal != 8)
+        return false;
+
+    // A newer open cancels an undrained request; its late setter is stale.
+    shadow.Open(3, 18, owner);
+    shadow.NoteSetter(3, 18, true, owner);
+    shadow.Open(3, 19, owner);
+    shadow.NoteSetter(3, 18, true, owner);
+    if (shadow.TakeSummary(3, 18, owner, summary) ||
+        shadow.TakeSummary(3, 19, owner, summary))
+        return false;
+
+    // Bounded drain: exactly 32 summaries per process.
+    for (std::uint32_t ordinal = 9; ordinal <= Shadow::kMaxSummaries; ++ordinal)
+    {
+        const long request = 100 + static_cast<long>(ordinal);
+        shadow.Open(3, request, owner);
+        shadow.NoteSetter(3, request, true, owner);
+        if (!shadow.TakeSummary(3, request, owner, summary) ||
+            summary.ordinal != ordinal)
+            return false;
+    }
+    shadow.Open(3, 200, owner);
+    shadow.NoteSetter(3, 200, true, owner);
+    if (shadow.TakeSummary(3, 200, owner, summary))
+        return false;
+
+    // Retire is terminal for one process.
+    shadow.Retire();
+    shadow.Arm(true, owner);
+    shadow.Open(4, 18, owner);
+    shadow.NoteCull(4, 18, true, owner);
+    shadow.NoteSetter(4, 18, true, owner);
+    return !shadow.Armed() &&
+        !shadow.TakeSummary(4, 18, owner, summary);
+}
+
 MountedStickRequestEvidence RequestEvidence(
     std::uint64_t seat, bool complete, const Matrix4& pose = Identity()) noexcept
 {
@@ -1652,6 +1862,8 @@ int main()
             TestReferenceDriftNearPiAndInvalidInputs},
         {"ReferenceDriftConjugatedFrameMeasuresNinetyDegrees",
             TestReferenceDriftConjugatedFrameMeasuresNinetyDegrees},
+        {"MountedShadowEpochResetFence", TestMountedShadowEpochResetFence},
+        {"MountedPhaseShadow", TestMountedPhaseShadow},
         {"StickActivationLifecycle", TestStickActivationLifecycle},
         {"StickDisableGates", TestStickDisableGates},
         {"StickActivationRefusesStaleFocus", TestStickActivationRefusesStaleFocus},

@@ -207,10 +207,10 @@ bool CreateAndClearFrameResources(void* device, const DrawStateSnapshot& snapsho
             // redraws changed controls. Ready/deploy and the in-game Ref2 HUD
             // contain moving translucent elements that must start from
             // transparent every frame.
-            const bool clearMenuColor =
-                !g_uiColorInitialized ||
-                g_uiColorClearPending ||
-                !g_retainNativeMenuColor;
+            const bool clearMenuColor = bfvr::ShouldClearRetainedMenuColor(
+                g_uiColorInitialized,
+                g_retainNativeMenuColor,
+                g_uiColorClearPending);
             const DWORD menuClearFlags =
                 kD3DClearZBuffer |
                 (HasStencil(snapshot.depthDescription.format)

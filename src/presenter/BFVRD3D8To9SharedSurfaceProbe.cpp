@@ -1,5 +1,6 @@
 #include "presenter/D3DSystemRuntime.h"
 #include "client/D3D8To9InteropPrimer.h"
+#include "client/internal/D3D8RetainedMenuColorPolicy.h"
 #include "presenter/D3D8To9CrossProcessProbe.h"
 
 #include "bfvr_runtime_diagnostics.hpp"
@@ -9,6 +10,7 @@
 #include <d3d11.h>
 
 #include <array>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <cwchar>
@@ -476,19 +478,26 @@ int wmain(int argc, wchar_t** argv)
     IDirect3D8* direct3D = createDirect3D(D3D_SDK_VERSION);
     IDirect3DDevice8* device8 = nullptr;
     IDirect3DSurface8* sharedSurface8 = nullptr;
+    IDirect3DSurface8* menuColorSurface8 = nullptr;
     IDirect3DSurface8* priorColor8 = nullptr;
     IDirect3DSurface8* priorDepth8 = nullptr;
     ID3D11Device* device11 = nullptr;
     ID3D11DeviceContext* context11 = nullptr;
     ID3D11Texture2D* sharedTexture11 = nullptr;
     ID3D11Texture2D* stagingTexture11 = nullptr;
+    ID3D11Texture2D* menuColorTexture11 = nullptr;
+    ID3D11Texture2D* menuColorStaging11 = nullptr;
     HANDLE sharedHandle = nullptr;
+    HANDLE menuColorHandle = nullptr;
     D3DPRESENT_PARAMETERS8 presentation = {};
     D3DSURFACE_DESC8 surfaceDescription = {};
     D3DVIEWPORT8 priorViewport = {};
+    D3DVIEWPORT8 menuViewport = {};
     D3D_FEATURE_LEVEL featureLevel = D3D_FEATURE_LEVEL_9_1;
     D3D11_TEXTURE2D_DESC sharedDescription = {};
     D3D11_TEXTURE2D_DESC stagingDescription = {};
+    D3D11_TEXTURE2D_DESC menuColorDescription = {};
+    D3D11_TEXTURE2D_DESC menuColorStagingDescription = {};
     D3D11_MAPPED_SUBRESOURCE mapped = {};
     const bfvr::D3DSystemRuntime* runtime = nullptr;
     const unsigned char* pixel = nullptr;
@@ -773,6 +782,164 @@ int wmain(int argc, wchar_t** argv)
         goto cleanup;
     }
 
+    // Isolated retained-menu GPU check on ONE additional hidden FP16 UI surface
+    // (D3DFMT_A16B16G16R16F / DXGI_FORMAT_R16G16B16A16_FLOAT), created through
+    // the existing createSharedTarget helper on the same hidden device. This
+    // exercises the actual production UI pixel format end to end; it does not
+    // touch the live bridge/translator publish path or any cross-process transport.
+    result = createSharedTarget(
+        device8,
+        kWidth,
+        kHeight,
+        D3DFMT_A16B16G16R16F,
+        &menuColorHandle,
+        reinterpret_cast<void**>(&menuColorSurface8));
+    if (FAILED(result) || menuColorSurface8 == nullptr || menuColorHandle == nullptr)
+    {
+        exitCode = Fail(L"FP16 menu-color shared target creation", result);
+        goto cleanup;
+    }
+    result = device11->OpenSharedResource(
+        menuColorHandle,
+        __uuidof(ID3D11Texture2D),
+        reinterpret_cast<void**>(&menuColorTexture11));
+    if (FAILED(result) || menuColorTexture11 == nullptr)
+    {
+        exitCode = Fail(L"FP16 menu-color OpenSharedResource", result);
+        goto cleanup;
+    }
+    menuColorTexture11->GetDesc(&menuColorDescription);
+    if (menuColorDescription.Format != DXGI_FORMAT_R16G16B16A16_FLOAT ||
+        menuColorDescription.Width != kWidth ||
+        menuColorDescription.Height != kHeight)
+    {
+        fwprintf(stderr, L"[FAIL] Unexpected FP16 menu-color shared texture.\n");
+        goto cleanup;
+    }
+    menuColorStagingDescription = menuColorDescription;
+    menuColorStagingDescription.Usage = D3D11_USAGE_STAGING;
+    menuColorStagingDescription.BindFlags = 0;
+    menuColorStagingDescription.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    menuColorStagingDescription.MiscFlags = 0;
+    result = device11->CreateTexture2D(
+        &menuColorStagingDescription,
+        nullptr,
+        &menuColorStaging11);
+    if (FAILED(result))
+    {
+        exitCode = Fail(L"FP16 menu-color staging texture creation", result);
+        goto cleanup;
+    }
+
+    menuViewport.Width = kWidth;
+    menuViewport.Height = kHeight;
+    menuViewport.MaxZ = 1.0f;
+    result = device8->SetRenderTarget(menuColorSurface8, nullptr);
+    result = SUCCEEDED(result) ? device8->SetViewport(&menuViewport) : result;
+    result = SUCCEEDED(result)
+        ? device8->Clear(0, nullptr, D3DCLEAR_TARGET, 0xFFFFFFFF, 1.0f, 0)
+        : result;
+    restoreResult =
+        priorColor8 == nullptr
+        ? E_FAIL
+        : device8->SetRenderTarget(priorColor8, priorDepth8);
+    viewportRestoreResult = device8->SetViewport(&priorViewport);
+    if (FAILED(result) || FAILED(restoreResult) || FAILED(viewportRestoreResult))
+    {
+        exitCode = Fail(
+            L"FP16 menu-color seed clear/restoration",
+            FAILED(result) ? result : FAILED(restoreResult) ? restoreResult : viewportRestoreResult);
+        goto cleanup;
+    }
+    result = waitForGpu(device8, 5000);
+    if (FAILED(result))
+    {
+        exitCode = Fail(L"FP16 menu-color seed GPU wait", result);
+        goto cleanup;
+    }
+    context11->CopyResource(menuColorStaging11, menuColorTexture11);
+    context11->Flush();
+    result = context11->Map(menuColorStaging11, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(result))
+    {
+        exitCode = Fail(L"FP16 menu-color seed readback map", result);
+        goto cleanup;
+    }
+    {
+        std::uint16_t menuColorPixel[4] = {};
+        std::memcpy(menuColorPixel, mapped.pData, sizeof(menuColorPixel));
+        const bool menuColorSeeded =
+            menuColorPixel[0] == 0x3C00 &&
+            menuColorPixel[1] == 0x3C00 &&
+            menuColorPixel[2] == 0x3C00 &&
+            menuColorPixel[3] == 0x3C00;
+        context11->Unmap(menuColorStaging11, 0);
+        if (!menuColorSeeded)
+        {
+            fwprintf(stderr, L"[FAIL] FP16 menu-color seed pixel was not opaque white.\n");
+            goto cleanup;
+        }
+    }
+
+    if (!bfvr::ShouldClearRetainedMenuColor(true, true, true))
+    {
+        fwprintf(stderr, L"[FAIL] Retained-menu clear predicate rejected pending clear.\n");
+        goto cleanup;
+    }
+    result = device8->SetRenderTarget(menuColorSurface8, nullptr);
+    result = SUCCEEDED(result) ? device8->SetViewport(&menuViewport) : result;
+    result = SUCCEEDED(result)
+        ? device8->Clear(0, nullptr, D3DCLEAR_TARGET, 0x00000000, 1.0f, 0)
+        : result;
+    restoreResult =
+        priorColor8 == nullptr
+        ? E_FAIL
+        : device8->SetRenderTarget(priorColor8, priorDepth8);
+    viewportRestoreResult = device8->SetViewport(&priorViewport);
+    if (FAILED(result) || FAILED(restoreResult) || FAILED(viewportRestoreResult))
+    {
+        exitCode = Fail(
+            L"FP16 retained-menu target clear/restoration",
+            FAILED(result) ? result : FAILED(restoreResult) ? restoreResult : viewportRestoreResult);
+        goto cleanup;
+    }
+    result = waitForGpu(device8, 5000);
+    if (FAILED(result))
+    {
+        exitCode = Fail(L"FP16 retained-menu GPU wait", result);
+        goto cleanup;
+    }
+    context11->CopyResource(menuColorStaging11, menuColorTexture11);
+    context11->Flush();
+    result = context11->Map(menuColorStaging11, 0, D3D11_MAP_READ, 0, &mapped);
+    if (FAILED(result))
+    {
+        exitCode = Fail(L"FP16 retained-menu readback map", result);
+        goto cleanup;
+    }
+    {
+        std::uint16_t menuColorPixel[4] = {};
+        std::memcpy(menuColorPixel, mapped.pData, sizeof(menuColorPixel));
+        const bool retainedMenuColorCleared =
+            menuColorPixel[0] == 0x0000 &&
+            menuColorPixel[1] == 0x0000 &&
+            menuColorPixel[2] == 0x0000 &&
+            menuColorPixel[3] == 0x0000;
+        context11->Unmap(menuColorStaging11, 0);
+        if (!retainedMenuColorCleared)
+        {
+            fwprintf(stderr, L"[FAIL] FP16 retained-menu clear pixel was not transparent.\n");
+            goto cleanup;
+        }
+    }
+
+    wprintf(
+        L"[PASS] Retained-menu FP16 UI surface verified: "
+        L"%ux%u D3DFMT_A16B16G16R16F/DXGI_FORMAT_R16G16B16A16_FLOAT, "
+        L"seed=opaque-white, cleared=transparent.\n",
+        kWidth,
+        kHeight);
+
     wprintf(
         L"[PASS] D3D8->D3D9->D3D11 shared surface verified: "
         L"%ux%u D3DFMT_A2B10G10R10/DXGI_FORMAT_R10G10B10A2_UNORM, "
@@ -808,6 +975,9 @@ cleanup:
     ReleaseInterface(priorDepth8);
     ReleaseInterface(priorColor8);
     ReleaseInterface(sharedSurface8);
+    ReleaseInterface(menuColorStaging11);
+    ReleaseInterface(menuColorTexture11);
+    ReleaseInterface(menuColorSurface8);
     ReleaseInterface(device8);
     ReleaseInterface(direct3D);
     DestroyWindow(window);

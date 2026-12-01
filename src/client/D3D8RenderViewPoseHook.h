@@ -56,6 +56,15 @@ public:
         LONG sequence,
         float& rollRadians) const noexcept;
     [[nodiscard]] bool IsMountedCameraDecoupled() const noexcept;
+    // BFVR_MOUNTED_PHASE_SHADOW=1 with normal/deep diagnostics only. The device
+    // thread is registered explicitly; every observation is owner-only.
+    void ArmMountedPhaseShadow(unsigned long deviceThreadId) noexcept;
+    void BeginMountedShadowReset() noexcept;
+    void EndMountedShadowReset() noexcept;
+    void RetireMountedPhaseShadow() noexcept;
+    void DrainMountedPhaseShadow(
+        LONG sequence,
+        D3D8RenderViewPoseLogCallback log) noexcept;
     void DisableAndRemove();
     void LogSummary() const;
 

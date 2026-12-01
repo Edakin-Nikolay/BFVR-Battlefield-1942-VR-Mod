@@ -8,6 +8,8 @@
 #include "client/D3D8RuntimeDiagnostics.h"
 #include "client/ScopeViewOverlay.h"
 #include "client/internal/D3D8MountedCallbackTrace.h"
+#include "client/internal/D3D8MountedPhaseShadow.h"
+#include "client/internal/D3D8MountedShadowEpoch.h"
 #include "client/VrListenerBasis.h"
 
 #include "stereo/MountedCameraMath.h"
@@ -21,6 +23,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdarg>
 #include <cstddef>
 #include <cmath>
@@ -446,6 +449,136 @@ public:
         // sequence publication. No pose/address data; metadata only.
         bfvr::diagnostics::MountedCallbackTraceRecordUpdatePose(
             request.sequence);
+        // Phase shadow: open only after publication, tagged with the open epoch.
+        OpenMountedPhaseShadow(request.sequence);
+    }
+
+    void ArmMountedPhaseShadow(unsigned long deviceThreadId) noexcept
+    {
+        if (mountedPhaseArmAttempted.exchange(true, std::memory_order_acq_rel))
+            return;
+        if (!diagnosticsEnabled || deviceThreadId == 0)
+        {
+            mountedPhaseShadow.Arm(false, 0);
+            mountedPhaseOwner.store(0, std::memory_order_release);
+            return;
+        }
+        std::array<wchar_t, 8> value = {};
+        const DWORD length = GetEnvironmentVariableW(
+            L"BFVR_MOUNTED_PHASE_SHADOW",
+            value.data(),
+            static_cast<DWORD>(value.size()));
+        const bool enabled = length == 1 && value[0] == L'1';
+        mountedPhaseShadow.Arm(
+            enabled,
+            static_cast<std::uint32_t>(deviceThreadId));
+        // Publish the owner identity only after the pure Arm completes. Every
+        // callback/drain acquires this before touching owner-only POD.
+        mountedPhaseOwner.store(
+            enabled ? static_cast<std::uint32_t>(deviceThreadId) : 0,
+            std::memory_order_release);
+    }
+
+    void BeginMountedShadowReset() noexcept
+    {
+        mountedShadowEpoch.BeginReset();
+    }
+
+    void EndMountedShadowReset() noexcept
+    {
+        mountedShadowEpoch.EndReset();
+    }
+
+    void RetireMountedPhaseShadow() noexcept
+    {
+        // Atomic-only: RemoveHooks may run on a non-device worker thread. Retire
+        // makes the epoch terminal before any hook is removed; owner POD stays
+        // untouched from here.
+        mountedShadowEpoch.Retire();
+    }
+
+    void DrainMountedPhaseShadow(
+        LONG sequence,
+        D3D8RenderViewPoseLogCallback log) noexcept
+    {
+        if (log == nullptr || !CanTouchMountedPhaseShadow())
+            return;
+        D3D8MountedPhaseShadow::Summary summary = {};
+        const std::uint64_t epoch = mountedShadowEpoch.OpenEpoch();
+        if (!mountedPhaseShadow.TakeSummary(
+                epoch,
+                sequence,
+                GetCurrentThreadId(),
+                summary))
+            return;
+        // A reset/teardown that raced the drain vetoes the observation; it does
+        // not affect the completed frame.
+        if (!mountedShadowEpoch.IsOpen(epoch))
+            return;
+        wchar_t message[192] = {};
+        const int written = swprintf_s(
+            message,
+            L"MOUNTED_PHASE_SHADOW ordinal=%u cullOrdinal=%u setterOrdinal=%u flags=0x%04X.",
+            static_cast<unsigned int>(summary.ordinal),
+            static_cast<unsigned int>(summary.cullOrdinal),
+            static_cast<unsigned int>(summary.setterOrdinal),
+            static_cast<unsigned int>(summary.flags));
+        if (written > 0)
+            log(message);
+    }
+
+    [[nodiscard]] bool CanTouchMountedPhaseShadow() const noexcept
+    {
+        const std::uint32_t owner =
+            mountedPhaseOwner.load(std::memory_order_acquire);
+        return owner != 0 &&
+            owner == static_cast<std::uint32_t>(GetCurrentThreadId());
+    }
+
+    void OpenMountedPhaseShadow(long sequence) noexcept
+    {
+        if (!CanTouchMountedPhaseShadow())
+            return;
+        mountedPhaseShadow.Open(
+            mountedShadowEpoch.OpenEpoch(),
+            sequence,
+            GetCurrentThreadId());
+    }
+
+    void NoteMountedPhaseShadowCull(long sequence, bool sourceValid) noexcept
+    {
+        if (!CanTouchMountedPhaseShadow())
+            return;
+        const std::uint64_t epoch = mountedShadowEpoch.OpenEpoch();
+        if (!mountedShadowEpoch.IsOpen(epoch))
+            return;
+        mountedPhaseShadow.NoteCull(
+            epoch,
+            sequence,
+            sourceValid,
+            GetCurrentThreadId());
+    }
+
+    [[nodiscard]] std::uint64_t SampleMountedShadowEpoch() const noexcept
+    {
+        return CanTouchMountedPhaseShadow()
+            ? mountedShadowEpoch.OpenEpoch()
+            : 0;
+    }
+
+    void NoteMountedPhaseShadowSetter(
+        std::uint64_t epoch,
+        long sequence,
+        bool stationValid) noexcept
+    {
+        if (epoch == 0 || !CanTouchMountedPhaseShadow() ||
+            !mountedShadowEpoch.IsOpen(epoch))
+            return;
+        mountedPhaseShadow.NoteSetter(
+            epoch,
+            sequence,
+            stationValid,
+            GetCurrentThreadId());
     }
 
     void ClearPose() noexcept
@@ -571,6 +704,7 @@ public:
 
     void DisableAndRemove()
     {
+        RetireMountedPhaseShadow();
         if (enabled)
         {
             if (frustumCreated)
@@ -873,9 +1007,19 @@ private:
         }
         const std::uint32_t preCullEpoch =
             bfvr::diagnostics::MountedCallbackTracePreCullEpoch();
+        // Sample the owner epoch before the existing station read; the same token
+        // must still be open after the read or the setter observation is dropped.
+        const std::uint64_t mountedPhaseEpochToken =
+            SampleMountedShadowEpoch();
         MountedWeaponStationPose station = {};
         const bool stationValid = readable &&
             ReadOccupiedMountedWeaponStationPose(station);
+        // Phase shadow: qualified first setter confirmation reuses the existing
+        // station observation; no additional game read or control decision.
+        NoteMountedPhaseShadowSetter(
+            mountedPhaseEpochToken,
+            sequence,
+            stationValid);
         // One-shot mounted-callback trace start: reuse the station observation
         // already computed above (no additional reads). Omits the trigger when it
         // cannot be paired to a valid occupied mounted station.
@@ -1233,6 +1377,11 @@ private:
         // ReadOccupiedMountedWeaponStationPose). No pose/camera/eligibility change.
         bfvr::diagnostics::MountedCallbackTracePreCullFrustumSample(
             sequence, &lastCameraSourceValid);
+        // Phase shadow: qualified first frustum only, using the already-cached
+        // source validity; no additional game read.
+        NoteMountedPhaseShadowCull(
+            sequence,
+            lastCameraSourceValid.load(std::memory_order_acquire));
         return DispatchFrustumSeh(renderView, callerReturn, sequence);
     }
 
@@ -1691,6 +1840,13 @@ private:
     // Read-only, single render-thread; no extra reads, hooks, addresses, parents,
     // or ABI beyond the existing active-VR Dispatch path.
     bool mountedPoseTraceEnabled = false;
+    // Opt-in mounted phase shadow: owner-only POD plus a separate atomic epoch.
+    // Foreign Reset/teardown only ever touches the epoch. mountedPhaseOwner is the
+    // acquire/release facade: 0 means disabled or foreign.
+    D3D8MountedPhaseShadow mountedPhaseShadow;
+    D3D8MountedShadowEpoch mountedShadowEpoch;
+    std::atomic<std::uint32_t> mountedPhaseOwner{0};
+    std::atomic<bool> mountedPhaseArmAttempted{false};
     // Row budget/cap counter must be LONG for InterlockedIncrement; the prior
     // uint32_t form was an invalid pointer-type for that API.
     volatile LONG mountedPoseTraceRows = 0;
@@ -1796,6 +1952,39 @@ bool D3D8RenderViewPoseHook::TryGetScopeOverlayRoll(
 bool D3D8RenderViewPoseHook::IsMountedCameraDecoupled() const noexcept
 {
     return impl_ != nullptr && impl_->IsMountedCameraDecoupled();
+}
+
+void D3D8RenderViewPoseHook::ArmMountedPhaseShadow(
+    unsigned long deviceThreadId) noexcept
+{
+    if (impl_ != nullptr)
+        impl_->ArmMountedPhaseShadow(deviceThreadId);
+}
+
+void D3D8RenderViewPoseHook::BeginMountedShadowReset() noexcept
+{
+    if (impl_ != nullptr)
+        impl_->BeginMountedShadowReset();
+}
+
+void D3D8RenderViewPoseHook::EndMountedShadowReset() noexcept
+{
+    if (impl_ != nullptr)
+        impl_->EndMountedShadowReset();
+}
+
+void D3D8RenderViewPoseHook::RetireMountedPhaseShadow() noexcept
+{
+    if (impl_ != nullptr)
+        impl_->RetireMountedPhaseShadow();
+}
+
+void D3D8RenderViewPoseHook::DrainMountedPhaseShadow(
+    LONG sequence,
+    D3D8RenderViewPoseLogCallback log) noexcept
+{
+    if (impl_ != nullptr)
+        impl_->DrainMountedPhaseShadow(sequence, log);
 }
 
 void D3D8RenderViewPoseHook::DisableAndRemove()
