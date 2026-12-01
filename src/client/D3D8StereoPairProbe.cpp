@@ -43,6 +43,7 @@
 #include "stereo/InfantryPresentationTurn.h"
 #include "stereo/StereoMath.h"
 #include "stereo/UiPointerMath.h"
+#include "stereo/MountedStickRequestCoordinator.h"
 #include <MinHook.h>
 
 #include <windows.h>
@@ -412,6 +413,7 @@ bfvr::D3D8RenderViewPoseHook g_renderViewPoseHook;
 bfvr::BFSoldierVrMotionFilter g_playerVrMotionFilter;
 bfvr::d3d8probe::D3D8StereoReadbackApi g_readbackApi = {};
 bfvr::D3D8RuntimeRenderRequest g_runtimeRenderRequest = {};
+bfvr::stereo::MountedStickRequestCoordinator g_mountedStickCoordinator;
 bfvr::D3D8RuntimeFramePosePolicy g_runtimeFramePosePolicy = {};
 bfvr::D3D8TrackingAnchor g_trackingAnchor = {};
 bfvr::stereo::InfantryPresentationTurnState
@@ -1625,6 +1627,8 @@ bool CompletePresentationFrame(void* device)
             bfvr::d3d8probe::ResetStereoFrameRecordForResourceReuse(g_frame);
             ResetWorldCrosshairFrameTransforms();
             g_presentationFramePublished = false;
+            if (!g_offlinePresentation)
+                AbandonMountedStickRequest();
             g_runtimeRenderRequest = {};
             g_runtimeFramePosePolicy = {};
             g_renderViewPoseHook.ClearPose();
@@ -2139,6 +2143,8 @@ HRESULT WINAPI HookPresent(
         bfvr::d3d8probe::ResetStereoFrameRecordForResourceReuse(g_frame);
         ResetWorldCrosshairFrameTransforms();
         g_presentationFramePublished = false;
+        if (!g_offlinePresentation)
+            AbandonMountedStickRequest();
         g_runtimeRenderRequest = {};
         g_runtimeFramePosePolicy = {};
         g_renderViewPoseHook.ClearPose();

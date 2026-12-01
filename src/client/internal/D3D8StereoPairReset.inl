@@ -52,6 +52,13 @@ HRESULT WINAPI HookReset(void* device, void* presentationParameters)
         g_runtimeRenderRequest = {};
         g_runtimeFramePosePolicy = {};
         g_renderViewPoseHook.ClearPose();
+        // Stage 1 dormant mounted-stick coordinator: a genuine owner Reset
+        // reopens the transport epoch. Only the owner device thread may mutate
+        // its POD; a foreign Reset/thread must not touch it.
+        if (GetCurrentThreadId() == g_record.deviceThreadId)
+        {
+            g_mountedStickCoordinator.ResetEpoch();
+        }
         // The process-lifetime OpenXR LOCAL origin is constant. Reset replaces
         // D3D8 resources only; it must never rearm a HMD-derived camera or
         // weapon basis while the user is alive, dead, or choosing a spawn.

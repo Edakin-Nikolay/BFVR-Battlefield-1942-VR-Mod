@@ -1,11 +1,44 @@
 // Included inside D3D8StereoPairProbe.cpp's anonymous namespace after the
 // frame-resource and shared-presentation helpers have been defined.
 
+// Owner abandonment of the single coordinator. Cancel retires every active
+// state (incl. Native); only Experimental/Discard return true, meaning the UI
+// may be dirty and needs a clear on the next owned frame.
+void AbandonMountedStickRequest()
+{
+    if (g_mountedStickCoordinator.Cancel())
+        g_uiColorClearPending = true;
+}
+
 bool FinalizeFrameTargets(void* device)
 {
     if (InterlockedCompareExchange(&g_frame.resourcesReady, 0, 0) == 0)
     {
         return false;
+    }
+
+    // P12 stage 1: dormant coordinator, consulted only for the continuous real
+    // presentation-mode x86 device owner. Discard/Experimental exits before
+    // publishing and falls back to continuous recovery.
+    if (IsPresentationMode() &&
+        g_runUntilStopped &&
+        !g_offlinePresentation &&
+        device == g_record.device &&
+        GetCurrentThreadId() == g_record.deviceThreadId)
+    {
+        const bfvr::stereo::MountedStickFrameDecision decision =
+            g_mountedStickCoordinator.Finalize(
+                g_runtimeRenderRequest.sequence > 0
+                    ? static_cast<std::uint64_t>(g_runtimeRenderRequest.sequence)
+                    : 0u,
+                bfvr::stereo::MountedStickRequestEvidence{});
+        if (decision == bfvr::stereo::MountedStickFrameDecision::Discard ||
+            decision == bfvr::stereo::MountedStickFrameDecision::Experimental)
+        {
+            g_uiColorClearPending = true;
+            g_presentationFramePublished = false;
+            return false;
+        }
     }
 
     const bool gpuSharedTargets =

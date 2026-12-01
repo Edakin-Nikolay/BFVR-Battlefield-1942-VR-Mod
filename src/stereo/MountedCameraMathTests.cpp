@@ -1,6 +1,7 @@
 #include "stereo/MountedCameraMath.h"
 #include "stereo/MountedStickCameraPolicy.h"
 #include "stereo/MountedStickFrameGate.h"
+#include "stereo/MountedStickRequestCoordinator.h"
 #include "stereo/StereoMath.h"
 
 #include <cmath>
@@ -27,6 +28,9 @@ using bfvr::stereo::CheckMountedStickFrame;
 using bfvr::stereo::VetoMountedStickFrame;
 using bfvr::stereo::FinalizeMountedStickFrame;
 using bfvr::stereo::ClearMountedStickFrame;
+using bfvr::stereo::MountedStickRequestCoordinator;
+using bfvr::stereo::MountedStickRequestEvidence;
+using bfvr::stereo::MountedStickRequestPhase;
 
 constexpr float kTolerance = 0.0001F;
 constexpr float kHalfPi = 1.57079632679F;
@@ -1406,6 +1410,193 @@ bool TestMountedStickFrameHigherSequenceReopensAndNoReopen() noexcept
             MountedStickFrameDecision::Inactive;
 }
 
+MountedStickRequestEvidence RequestEvidence(
+    std::uint64_t seat, bool complete, const Matrix4& pose = Identity()) noexcept
+{
+    MountedStickRequestEvidence e{};
+    e.proof = FrameEvidence(seat, complete);
+    e.snapshotComplete = complete;
+    e.cameraWorld = pose;
+    return e;
+}
+
+bool TestMountedRequestNativeAndExperimentalPhases() noexcept
+{
+    MountedStickRequestCoordinator c;
+    auto native = RequestEvidence(4, false);
+    if (c.Check(10) != MountedStickFrameDecision::Inactive ||
+        c.Finalize(10, native) != MountedStickFrameDecision::Inactive ||
+        c.Begin(1, native) != MountedStickFrameDecision::Native ||
+        c.Finalize(1, native) != MountedStickFrameDecision::Native ||
+        c.Finalize(1, native) != MountedStickFrameDecision::Discard)
+        return false;
+
+    const auto pose = Translation(1.0F, 2.0F, 3.0F);
+    auto experimental = RequestEvidence(9, true, pose);
+    if (c.Begin(2, experimental) != MountedStickFrameDecision::Experimental)
+        return false;
+    Matrix4 captured{};
+    if (!c.Snapshot(2, captured) || !NearlyEqual(captured, pose) ||
+        c.Snapshot(1, captured))
+        return false;
+    const auto token = c.CapturedFaultToken(2);
+    if (token == 0 ||
+        c.Acknowledge(2, MountedStickRequestPhase::Cull, experimental) !=
+            MountedStickFrameDecision::Experimental ||
+        c.Acknowledge(2, MountedStickRequestPhase::Setter, experimental) !=
+            MountedStickFrameDecision::Experimental ||
+        c.Finalize(2, experimental) != MountedStickFrameDecision::Experimental ||
+        c.Abort(token))
+        return false;
+    return true;
+}
+
+bool TestMountedRequestRejectsBadPhasePoseAndMissingEvidence() noexcept
+{
+    MountedStickRequestCoordinator c;
+    auto e = RequestEvidence(3, true);
+    if (c.Begin(1, e) != MountedStickFrameDecision::Experimental) return false;
+    auto changed = e;
+    changed.cameraWorld = Translation(1.0F, 0.0F, 0.0F);
+    if (c.Acknowledge(1, MountedStickRequestPhase::Cull, e) !=
+            MountedStickFrameDecision::Experimental ||
+        c.Acknowledge(1, MountedStickRequestPhase::Setter, changed) !=
+            MountedStickFrameDecision::Discard ||
+        c.Finalize(1, e) != MountedStickFrameDecision::Discard)
+        return false;
+
+    if (c.Begin(2, RequestEvidence(0, true)) != MountedStickFrameDecision::Native ||
+        c.Finalize(2, RequestEvidence(0, true)) != MountedStickFrameDecision::Native)
+        return false; // observer-only evidence stays Native; phases are irrelevant
+    auto invalid = e;
+    invalid.snapshotComplete = false;
+    if (c.Begin(3, invalid) != MountedStickFrameDecision::Native ||
+        c.Finalize(3, invalid) != MountedStickFrameDecision::Native)
+        return false; // missing snapshot cannot enter Experimental
+    invalid = e;
+    invalid.cameraWorld.values[0][0] = std::numeric_limits<float>::quiet_NaN();
+    if (c.Begin(4, invalid) != MountedStickFrameDecision::Native ||
+        c.Finalize(4, invalid) != MountedStickFrameDecision::Native ||
+        c.Begin(5, e) != MountedStickFrameDecision::Experimental)
+        return false;
+    if (c.Acknowledge(5, MountedStickRequestPhase::Setter, e) !=
+            MountedStickFrameDecision::Discard ||
+        c.Finalize(5, e) != MountedStickFrameDecision::Discard ||
+        c.Begin(6, e) != MountedStickFrameDecision::Experimental ||
+        c.Finalize(6, e) != MountedStickFrameDecision::Discard)
+        return false;
+    if (c.Begin(7, e) != MountedStickFrameDecision::Experimental)
+        return false;
+    return c.Acknowledge(7, static_cast<MountedStickRequestPhase>(9), e) ==
+            MountedStickFrameDecision::Discard &&
+        c.Finalize(7, e) == MountedStickFrameDecision::Discard;
+}
+
+bool TestMountedRequestLateLossDuplicateAndStaleIsolation() noexcept
+{
+    MountedStickRequestCoordinator c;
+    auto e = RequestEvidence(7, true);
+    if (c.Begin(5, e) != MountedStickFrameDecision::Experimental) return false;
+    const auto oldToken = c.CapturedFaultToken(5);
+    if (c.Acknowledge(5, MountedStickRequestPhase::Cull, e) !=
+            MountedStickFrameDecision::Experimental ||
+        c.Acknowledge(5, MountedStickRequestPhase::Setter, e) !=
+            MountedStickFrameDecision::Experimental ||
+        c.Acknowledge(5, MountedStickRequestPhase::Setter, RequestEvidence(8, true)) !=
+            MountedStickFrameDecision::Discard ||
+        c.Finalize(5, e) != MountedStickFrameDecision::Discard ||
+        c.Finalize(5, e) != MountedStickFrameDecision::Discard ||
+        c.Begin(5, e) != MountedStickFrameDecision::Inactive ||
+        c.Begin(4, e) != MountedStickFrameDecision::Inactive ||
+        c.Begin(6, e) != MountedStickFrameDecision::Experimental)
+        return false;
+    const auto freshToken = c.CapturedFaultToken(6);
+    return freshToken != 0 && freshToken != oldToken && !c.Abort(oldToken) &&
+        c.Acknowledge(6, MountedStickRequestPhase::Cull, e) ==
+            MountedStickFrameDecision::Experimental &&
+        c.Acknowledge(6, MountedStickRequestPhase::Setter, e) ==
+            MountedStickFrameDecision::Experimental &&
+        c.Finalize(6, e) == MountedStickFrameDecision::Experimental;
+}
+
+bool TestMountedRequestMismatchPreservesLiveRequest() noexcept
+{
+    MountedStickRequestCoordinator c;
+    const auto e = RequestEvidence(6, true);
+    if (c.Begin(10, e) != MountedStickFrameDecision::Experimental ||
+        c.Finalize(11, e) != MountedStickFrameDecision::Discard ||
+        c.Check(10) != MountedStickFrameDecision::Experimental ||
+        c.Acknowledge(10, MountedStickRequestPhase::Cull, e) !=
+            MountedStickFrameDecision::Experimental ||
+        c.Acknowledge(10, MountedStickRequestPhase::Setter, e) !=
+            MountedStickFrameDecision::Experimental ||
+        c.Finalize(10, e) != MountedStickFrameDecision::Experimental ||
+        c.Finalize(10, e) != MountedStickFrameDecision::Discard ||
+        c.Finalize(9, e) != MountedStickFrameDecision::Discard ||
+        c.Finalize(0, e) != MountedStickFrameDecision::Discard)
+        return false;
+    MountedStickRequestCoordinator zero;
+    return zero.Finalize(0, e) == MountedStickFrameDecision::Inactive &&
+        zero.Begin(1, e) == MountedStickFrameDecision::Experimental &&
+        zero.Finalize(0, e) == MountedStickFrameDecision::Discard;
+}
+
+bool TestMountedRequestCancelNativeAndDormant() noexcept
+{
+    MountedStickRequestCoordinator c;
+    const auto native = RequestEvidence(0, false);
+    if (c.Cancel() ||
+        c.Begin(1, native) != MountedStickFrameDecision::Native ||
+        c.Cancel() ||
+        c.Begin(2, native) != MountedStickFrameDecision::Native ||
+        c.Finalize(2, native) != MountedStickFrameDecision::Native ||
+        c.Cancel())
+        return false;
+    const auto experimental = RequestEvidence(4, true);
+    return c.Begin(3, experimental) == MountedStickFrameDecision::Experimental &&
+        c.Cancel() &&
+        c.Begin(4, native) == MountedStickFrameDecision::Native;
+}
+
+bool TestMountedRequestRejectsReflectionAsNative() noexcept
+{
+    MountedStickRequestCoordinator c;
+    auto reflected = RequestEvidence(8, true);
+    reflected.cameraWorld.values[0][0] = -1.0F;
+    return c.Begin(1, reflected) == MountedStickFrameDecision::Native &&
+        c.Finalize(1, reflected) == MountedStickFrameDecision::Native;
+}
+
+bool TestMountedRequestFaultAndCloseOrderingsAndResets() noexcept
+{
+    MountedStickRequestCoordinator c;
+    auto e = RequestEvidence(2, true);
+    if (c.Begin(1, e) != MountedStickFrameDecision::Experimental) return false;
+    auto token = c.CapturedFaultToken(1);
+    static_cast<void>(c.Acknowledge(1, MountedStickRequestPhase::Cull, e));
+    static_cast<void>(c.Acknowledge(1, MountedStickRequestPhase::Setter, e));
+    if (!c.Abort(token) || c.Finalize(1, e) != MountedStickFrameDecision::Discard)
+        return false;
+    if (c.Begin(2, e) != MountedStickFrameDecision::Experimental) return false;
+    token = c.CapturedFaultToken(2);
+    static_cast<void>(c.Acknowledge(2, MountedStickRequestPhase::Cull, e));
+    static_cast<void>(c.Acknowledge(2, MountedStickRequestPhase::Setter, e));
+    if (c.Finalize(2, e) != MountedStickFrameDecision::Experimental || c.Abort(token))
+        return false;
+    if (c.Begin(3, e) != MountedStickFrameDecision::Experimental) return false;
+    token = c.CapturedFaultToken(3);
+    if (!c.Cancel()) return false;
+    if (c.Abort(token) || c.Begin(3, e) != MountedStickFrameDecision::Inactive ||
+        c.Begin(4, e) != MountedStickFrameDecision::Experimental)
+        return false;
+    token = c.CapturedFaultToken(4);
+    c.ResetEpoch();
+    if (c.Abort(token) || c.Begin(1, e) != MountedStickFrameDecision::Experimental)
+        return false;
+    const auto afterEpoch = c.CapturedFaultToken(1);
+    return afterEpoch != token && !c.Abort(token);
+}
+
 struct NamedTest
 {
     const char* name;
@@ -1479,6 +1670,20 @@ int main()
             TestMountedStickFrameMismatchedSequenceDoesNotAuthorize},
         {"MountedStickFrameHigherSequenceReopensAndNoReopen",
             TestMountedStickFrameHigherSequenceReopensAndNoReopen},
+        {"MountedRequestNativeAndExperimentalPhases",
+            TestMountedRequestNativeAndExperimentalPhases},
+        {"MountedRequestRejectsBadPhasePoseAndMissingEvidence",
+            TestMountedRequestRejectsBadPhasePoseAndMissingEvidence},
+        {"MountedRequestLateLossDuplicateAndStaleIsolation",
+            TestMountedRequestLateLossDuplicateAndStaleIsolation},
+        {"MountedRequestMismatchPreservesLiveRequest",
+            TestMountedRequestMismatchPreservesLiveRequest},
+        {"MountedRequestCancelNativeAndDormant",
+            TestMountedRequestCancelNativeAndDormant},
+        {"MountedRequestRejectsReflectionAsNative",
+            TestMountedRequestRejectsReflectionAsNative},
+        {"MountedRequestFaultAndCloseOrderingsAndResets",
+            TestMountedRequestFaultAndCloseOrderingsAndResets},
     };
 
     bool failed = false;

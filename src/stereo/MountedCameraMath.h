@@ -8,6 +8,8 @@
 namespace bfvr::stereo
 {
 
+[[nodiscard]] bool IsD3D8MountedCameraPoseRigid(const Matrix4& cameraWorld) noexcept;
+
 // Captures the game's native camera in the occupied weapon station's local
 // coordinate frame. Both inputs are rigid camera/object-to-world transforms
 // in BF1942's D3D8 row-vector convention.

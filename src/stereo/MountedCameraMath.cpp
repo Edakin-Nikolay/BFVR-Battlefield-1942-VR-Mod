@@ -272,6 +272,11 @@ std::optional<Matrix4> Invert(const Matrix4& matrix) noexcept
 
 namespace bfvr::stereo
 {
+
+bool IsD3D8MountedCameraPoseRigid(const Matrix4& cameraWorld) noexcept
+{
+    return IsProperRigidAffine(cameraWorld);
+}
 std::optional<Matrix4> CaptureD3D8MountedCameraAnchor(
     const Matrix4& sourceCameraWorld,
     const Matrix4& stationWorld) noexcept
