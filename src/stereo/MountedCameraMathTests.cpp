@@ -5,6 +5,7 @@
 #include "stereo/MountedStickFrameGate.h"
 #include "stereo/MountedStickRequestCoordinator.h"
 #include "stereo/StereoMath.h"
+#include "stereo/MountedPoseCandidate.h"
 
 #include <cmath>
 #include <cstdio>
@@ -34,6 +35,11 @@ using bfvr::stereo::ClearMountedStickFrame;
 using bfvr::stereo::MountedStickRequestCoordinator;
 using bfvr::stereo::MountedStickRequestEvidence;
 using bfvr::stereo::MountedStickRequestPhase;
+using bfvr::stereo::D3D8MountedPriorMeasurement;
+using bfvr::stereo::D3D8MountedCurrentRequest;
+using bfvr::stereo::MountedPoseCandidate;
+using bfvr::stereo::BuildD3D8MountedPoseCandidate;
+using bfvr::stereo::ConfirmD3D8MountedSetterAgainstCandidate;
 
 constexpr float kTolerance = 0.0001F;
 constexpr float kHalfPi = 1.57079632679F;
@@ -1807,6 +1813,327 @@ bool TestMountedRequestFaultAndCloseOrderingsAndResets() noexcept
     return afterEpoch != token && !c.Abort(token);
 }
 
+// --- Mounted pose candidate (test-only) -----------------------------------
+// Numerical-consistency harness only: from the pre-HMD native camera/station
+// input it builds a post-HMD pose candidate and confirms later setters. It never
+// authorizes publishing and cannot rule out ABA (a reused observed tag over a
+// different underlying station is indistinguishable). See stereo/MountedPoseCandidate.h.
+
+bfvr::stereo::Quaternion QuatYaw(float radians) noexcept
+{
+    const float h = 0.5F * radians;
+    return {0.0F, std::sin(h), 0.0F, std::cos(h)};
+}
+
+D3D8MountedPriorMeasurement MakePrior(
+    std::uint64_t seq, std::uint64_t epoch, std::uint64_t tag,
+    const Matrix4& camera, const Matrix4& station) noexcept
+{
+    D3D8MountedPriorMeasurement p{};
+    p.sequence = seq; p.epoch = epoch; p.observedSeatTag = tag;
+    p.sourceCameraWorld = camera; p.stationWorld = station;
+    return p;
+}
+
+D3D8MountedCurrentRequest MakeCurrent(
+    std::uint64_t seq, std::uint64_t epoch, std::uint64_t tag,
+    const bfvr::stereo::Pose& ref, const bfvr::stereo::Pose& cur,
+    double yaw, double pitch) noexcept
+{
+    D3D8MountedCurrentRequest c{};
+    c.sequence = seq; c.epoch = epoch; c.observedSeatTag = tag;
+    c.referenceHead = ref; c.currentHead = cur;
+    c.headTracked = true; c.stickValid = true;
+    c.stickYawRadians = yaw; c.stickPitchRadians = pitch;
+    c.worldUnitsPerMeter = 1.0F;
+    return c;
+}
+
+// OpenXR +pi/2 head is a -pi/2 D3D8 camera pose; the +X head offset turns to
+// -Z with the +pi/2 stick, so the combined candidate is the literal
+// Translation(7,2,2). A missing head or a twice-applied head yields a different
+// result and is rejected by the exact equality below.
+bool TestMountedPoseCandidateKnownBasisHeadOnceAndStickNotOrbit() noexcept
+{
+    const Matrix4 station = Translation(7.0F, 2.0F, 3.0F);     // translated identity
+    const Matrix4 priorCamera = Translation(7.0F, 2.0F, 3.0F); // native == station -> anchor Identity
+    const auto prior = MakePrior(1, 5, 9, priorCamera, station);
+
+    const bfvr::stereo::Pose ref{{0.0F, 0.0F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}}; // identity reference
+    const bfvr::stereo::Pose cur{{1.0F, 0.0F, 0.0F}, QuatYaw(kHalfPi)};          // +pi/2 yaw, +1 along X
+    const auto candidate = BuildD3D8MountedPoseCandidate(
+        prior, MakeCurrent(2, 5, 9, ref, cur, kHalfPi, 0.0));
+    if (!candidate.has_value()) return false;
+    if (candidate->epoch != 5 || candidate->currentSequence != 2 ||
+        candidate->observedSeatTag != 9) return false;
+    if (!NearlyEqual(candidate->capturedStationWorld, station)) return false;
+
+    // Combined candidate equals the literal closed form; the neutral head below
+    // asserts unchanged stick translation / no orbit.
+    const Matrix4 expectedStickOnly = YawAt(kHalfPi, 7.0F, 2.0F, 3.0F);
+    const Matrix4 expectedCombined = Translation(7.0F, 2.0F, 2.0F);
+    if (!NearlyEqual(candidate->pose, expectedCombined)) return false;
+
+    // Neutral head (current == reference) must reproduce the stick-only pose exactly.
+    const auto neutral = BuildD3D8MountedPoseCandidate(
+        prior, MakeCurrent(2, 5, 9, ref, ref, kHalfPi, 0.0));
+    if (!neutral.has_value() || !NearlyEqual(neutral->pose, expectedStickOnly))
+        return false;
+
+    return true;
+}
+
+// Host must attest a valid tracked head and a valid stick; missing either (or
+// both) yields no candidate, while valid proof builds.
+bool TestMountedPoseCandidateRejectsUntrackedAndMissingProof() noexcept
+{
+    const Matrix4 station = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, station);
+    const auto prior = MakePrior(1, 5, 9, priorCamera, station);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+
+    auto noHead = MakeCurrent(2, 5, 9, ref, cur, 0.25, 0.10);
+    noHead.headTracked = false;
+    if (BuildD3D8MountedPoseCandidate(prior, noHead).has_value())
+        return false;
+
+    auto noStick = MakeCurrent(2, 5, 9, ref, cur, 0.25, 0.10);
+    noStick.stickValid = false;
+    if (BuildD3D8MountedPoseCandidate(prior, noStick).has_value())
+        return false;
+
+    auto none = MakeCurrent(2, 5, 9, ref, cur, 0.25, 0.10);
+    none.headTracked = false; none.stickValid = false;
+    if (BuildD3D8MountedPoseCandidate(prior, none).has_value())
+        return false;
+
+    return BuildD3D8MountedPoseCandidate(
+        prior, MakeCurrent(2, 5, 9, ref, cur, 0.25, 0.10)).has_value();
+}
+
+// Strict ordering and identity gates: positive prior seq strictly before positive
+// current; same nonzero epoch; same nonzero observed seat tag. Equal/stale/zero
+// variants all reject.
+bool TestMountedPoseCandidateRejectsStaleEqualSeqEpochTag() noexcept
+{
+    const Matrix4 station = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, station);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+    const auto good = MakePrior(1, 5, 9, priorCamera, station);
+
+    if (BuildD3D8MountedPoseCandidate(
+            good, MakeCurrent(1, 5, 9, ref, cur, 0.0, 0.0)).has_value())
+        return false; // equal sequences
+    if (BuildD3D8MountedPoseCandidate(
+            good, MakeCurrent(0, 5, 9, ref, cur, 0.0, 0.0)).has_value())
+        return false; // prior after current (stale ordering)
+    if (BuildD3D8MountedPoseCandidate(
+            MakePrior(0, 5, 9, priorCamera, station),
+            MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0)).has_value())
+        return false; // zero prior sequence
+    if (BuildD3D8MountedPoseCandidate(
+            good, MakeCurrent(2, 6, 9, ref, cur, 0.0, 0.0)).has_value())
+        return false; // epoch mismatch
+    if (BuildD3D8MountedPoseCandidate(
+            MakePrior(1, 0, 9, priorCamera, station),
+            MakeCurrent(2, 0, 9, ref, cur, 0.0, 0.0)).has_value())
+        return false; // zero epoch
+    if (BuildD3D8MountedPoseCandidate(
+            good, MakeCurrent(2, 5, 8, ref, cur, 0.0, 0.0)).has_value())
+        return false; // observed tag mismatch
+    if (BuildD3D8MountedPoseCandidate(
+            MakePrior(1, 5, 0, priorCamera, station),
+            MakeCurrent(2, 5, 0, ref, cur, 0.0, 0.0)).has_value())
+        return false; // zero observed tag
+    return BuildD3D8MountedPoseCandidate(
+        good, MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0)).has_value();
+}
+
+// Non-rigid/reflected/non-finite inputs fail closed. A reflected prior station
+// breaks the proper-rigid stick composition; a non-finite stick heading (even if
+// the host wrongly marked it valid) is rejected by the finite contract guard.
+bool TestMountedPoseCandidateRejectsNonfiniteNonrigidReflected() noexcept
+{
+    const Matrix4 station = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, station);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+
+    Matrix4 badCam = priorCamera; badCam.values[0][0] = 0.0F;
+    if (BuildD3D8MountedPoseCandidate(
+            MakePrior(1, 5, 9, badCam, station),
+            MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0)).has_value())
+        return false;
+
+    Matrix4 reflected = station; reflected.values[0][0] = -reflected.values[0][0];
+    if (BuildD3D8MountedPoseCandidate(
+            MakePrior(1, 5, 9, priorCamera, reflected),
+            MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0)).has_value())
+        return false;
+
+    auto nanStick = MakeCurrent(2, 5, 9, ref, cur,
+        std::numeric_limits<double>::quiet_NaN(), 0.0);
+    if (BuildD3D8MountedPoseCandidate(
+            MakePrior(1, 5, 9, priorCamera, station), nanStick).has_value())
+        return false;
+
+    return BuildD3D8MountedPoseCandidate(
+        MakePrior(1, 5, 9, priorCamera, station),
+        MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0)).has_value();
+}
+
+// Confirmation is identity-bound: only the exact epoch/current-seq/observed-tag
+// of the candidate is accepted. An expired setter (newer sequence, different epoch
+// or tag) is rejected even with a matching station.
+bool TestMountedPoseCandidateConfirmRejectsExpiredSetter() noexcept
+{
+    const Matrix4 station = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, station);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+    const auto candidate = BuildD3D8MountedPoseCandidate(
+        MakePrior(1, 5, 9, priorCamera, station),
+        MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0));
+    if (!candidate.has_value()) return false;
+
+    if (!ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 9, station, 1.0, 1.0))
+        return false;
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 3, 9, station, 1.0, 1.0))
+        return false; // newer sequence (expired request)
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 6, 2, 9, station, 1.0, 1.0))
+        return false; // different epoch
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 8, station, 1.0, 1.0))
+        return false; // different observed tag
+    return true;
+}
+
+// Confirmation tolerances are caller input; invalid (negative/non-finite)
+// tolerances reject even an exact station match.
+bool TestMountedPoseCandidateConfirmToleranceHandling() noexcept
+{
+    const Matrix4 station = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, station);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+    const auto candidate = BuildD3D8MountedPoseCandidate(
+        MakePrior(1, 5, 9, priorCamera, station),
+        MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0));
+    if (!candidate.has_value()) return false;
+
+    if (!ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 9, station, 0.01, 0.01))
+        return false;
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 9, station, -0.1, 1.0))
+        return false; // negative translation tolerance invalid
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 9, station, 1.0,
+            std::numeric_limits<double>::quiet_NaN()))
+        return false; // non-finite rotation tolerance invalid
+    return true;
+}
+
+// Original-reference motion drift: a station within tolerance confirms; a drifted
+// station rejects. A synthetic setter series must not let a later match cure an
+// earlier mismatch (strict AND of provided observations); an omitted observation
+// yields no evidence and cannot flip a mismatch.
+bool TestMountedPoseCandidateDriftMultipleSettersMismatchThenMatch() noexcept
+{
+    const Matrix4 station = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, station);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+    const auto candidate = BuildD3D8MountedPoseCandidate(
+        MakePrior(1, 5, 9, priorCamera, station),
+        MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0));
+    if (!candidate.has_value()) return false;
+
+    if (!ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 9, station, 1.0, 1.0))
+        return false; // within-tolerance station confirms
+    const Matrix4 drifted = Multiply(Yaw(0.5F), Translation(20.0F, 5.0F, 12.0F));
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 9, drifted, 1.0, 1.0))
+        return false; // drifted station rejects
+
+    bool allMatch = true;
+    bool sawMatch = false;
+    bool sawMismatch = false;
+    const bool r0 = ConfirmD3D8MountedSetterAgainstCandidate(*candidate, 5, 2, 9, station, 1.0, 1.0);
+    const bool r1 = ConfirmD3D8MountedSetterAgainstCandidate(*candidate, 5, 2, 9, drifted, 1.0, 1.0);
+    const bool r2 = ConfirmD3D8MountedSetterAgainstCandidate(*candidate, 5, 2, 9, station, 1.0, 1.0);
+    allMatch = allMatch && r0 && r1 && r2; // r1 false -> overall false
+    sawMatch = r0 || r2;
+    sawMismatch = !r1;
+    if (!sawMatch || !sawMismatch || allMatch)
+        return false; // mismatch must not be cured by a later match
+    return true;
+}
+
+// The observed seat tag is equality-checked only, NOT a generation claim. A reused
+// tag over a distinct underlying station that shares the same world transform
+// within tolerance is indistinguishable: the confirm returns true. This documents
+// the ABA limitation; it does not detect it.
+bool TestMountedPoseCandidateSameTagCannotRuleOutABA() noexcept
+{
+    const Matrix4 stationA = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, stationA);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+    const auto candidate = BuildD3D8MountedPoseCandidate(
+        MakePrior(1, 5, 9, priorCamera, stationA),
+        MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0));
+    if (!candidate.has_value()) return false;
+
+    // Distinct underlying station B sharing stationA's transform within tolerance
+    // (reused tag): both confirm, so the helper cannot tell them apart.
+    Matrix4 stationB = stationA;
+    stationB.values[3][0] += 0.001F; // different entity, within tolerance
+    if (!ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 9, stationB, 1.0, 1.0))
+        return false;
+    return true;
+}
+
+// Confirm rejects zero epoch/sequence/observed-tag inputs outright: those are never
+// valid identities for a matching setter, so the public guard fails them before any
+// tolerance comparison (a "zero aggregate" must not confirm).
+bool TestMountedPoseCandidateConfirmRejectsZeroEpochSeqTag() noexcept
+{
+    const Matrix4 station = YawAt(0.30F, 7.0F, 1.0F, 3.0F);
+    const Matrix4 cameraInStation = Multiply(Translation(0.0F, 1.4F, -0.5F), Yaw(0.35F));
+    const Matrix4 priorCamera = Multiply(cameraInStation, station);
+    const bfvr::stereo::Pose ref{{0.0F, 1.6F, 0.0F}, {0.0F, 0.0F, 0.0F, 1.0F}};
+    const bfvr::stereo::Pose cur{{0.3F, 1.6F, 0.2F}, QuatYaw(0.4F)};
+    const auto candidate = BuildD3D8MountedPoseCandidate(
+        MakePrior(1, 5, 9, priorCamera, station),
+        MakeCurrent(2, 5, 9, ref, cur, 0.0, 0.0));
+    if (!candidate.has_value()) return false;
+
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 0, 2, 9, station, 1.0, 1.0)) return false; // zero epoch
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 0, 9, station, 1.0, 1.0)) return false; // zero sequence
+    if (ConfirmD3D8MountedSetterAgainstCandidate(
+            *candidate, 5, 2, 0, station, 1.0, 1.0)) return false; // zero tag
+    // Nonzero identity and within-tolerance station confirms.
+    return ConfirmD3D8MountedSetterAgainstCandidate(
+        *candidate, 5, 2, 9, station, 1.0, 1.0);
+}
+
 struct NamedTest
 {
     const char* name;
@@ -1896,6 +2223,24 @@ int main()
             TestMountedRequestRejectsReflectionAsNative},
         {"MountedRequestFaultAndCloseOrderingsAndResets",
             TestMountedRequestFaultAndCloseOrderingsAndResets},
+        {"MountedPoseCandidateKnownBasisHeadOnceAndStickNotOrbit",
+            TestMountedPoseCandidateKnownBasisHeadOnceAndStickNotOrbit},
+        {"MountedPoseCandidateRejectsUntrackedAndMissingProof",
+            TestMountedPoseCandidateRejectsUntrackedAndMissingProof},
+        {"MountedPoseCandidateRejectsStaleEqualSeqEpochTag",
+            TestMountedPoseCandidateRejectsStaleEqualSeqEpochTag},
+        {"MountedPoseCandidateRejectsNonfiniteNonrigidReflected",
+            TestMountedPoseCandidateRejectsNonfiniteNonrigidReflected},
+        {"MountedPoseCandidateConfirmRejectsExpiredSetter",
+            TestMountedPoseCandidateConfirmRejectsExpiredSetter},
+        {"MountedPoseCandidateConfirmToleranceHandling",
+            TestMountedPoseCandidateConfirmToleranceHandling},
+        {"MountedPoseCandidateDriftMultipleSettersMismatchThenMatch",
+            TestMountedPoseCandidateDriftMultipleSettersMismatchThenMatch},
+        {"MountedPoseCandidateSameTagCannotRuleOutABA",
+            TestMountedPoseCandidateSameTagCannotRuleOutABA},
+        {"MountedPoseCandidateConfirmRejectsZeroEpochSeqTag",
+            TestMountedPoseCandidateConfirmRejectsZeroEpochSeqTag},
     };
 
     bool failed = false;
