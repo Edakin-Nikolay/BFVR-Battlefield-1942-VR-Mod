@@ -1,7 +1,9 @@
 #include "presenter/D3DSystemRuntime.h"
 #include "client/D3D8To9InteropPrimer.h"
 #include "client/internal/D3D8RetainedMenuColorPolicy.h"
+#include "client/internal/D3D8MountedFrameFinalization.h"
 #include "presenter/D3D8To9CrossProcessProbe.h"
+#include "stereo/MountedStickRequestCoordinator.h"
 
 #include "bfvr_runtime_diagnostics.hpp"
 #include "bfvr_shared_bridge.hpp"
@@ -363,6 +365,7 @@ int wmain(int argc, wchar_t** argv)
     bool enableAmbientOcclusion = false;
     bool enableScreenSpaceGlobalIllumination = false;
     bool enableWaterReflections = false;
+    bool clearPending = false;
     for (int index = 1; index < argc; ++index)
     {
         if (wcscmp(argv[index], L"--consumer") == 0 && index + 1 < argc)
@@ -782,6 +785,85 @@ int wmain(int argc, wchar_t** argv)
         goto cleanup;
     }
 
+    {
+        bfvr::stereo::MountedStickRequestEvidence initialEvidence{};
+        initialEvidence.snapshotComplete = true;
+        initialEvidence.cameraWorld.values[0][0] = 1.0F;
+        initialEvidence.cameraWorld.values[1][1] = 1.0F;
+        initialEvidence.cameraWorld.values[2][2] = 1.0F;
+        initialEvidence.cameraWorld.values[3][3] = 1.0F;
+        initialEvidence.proof.seatGeneration = 1;
+        initialEvidence.proof.poseComplete = true;
+        bool presentationPublished = true;
+        bfvr::stereo::MountedStickRequestCoordinator mountedCoordinator;
+        if (mountedCoordinator.Begin(1, initialEvidence) !=
+                bfvr::stereo::MountedStickFrameDecision::Experimental ||
+            mountedCoordinator.Acknowledge(1, bfvr::stereo::MountedStickRequestPhase::Cull, initialEvidence) !=
+                bfvr::stereo::MountedStickFrameDecision::Experimental)
+        {
+            fwprintf(stderr, L"[FAIL] Mounted finalization fixture did not reach cull.\n");
+            exitCode = 1;
+            goto cleanup;
+        }
+        auto failedSetterEvidence = initialEvidence;
+        failedSetterEvidence.proof.seatGeneration = 0;
+        if (mountedCoordinator.Acknowledge(
+                1, bfvr::stereo::MountedStickRequestPhase::Setter, failedSetterEvidence) !=
+                bfvr::stereo::MountedStickFrameDecision::Discard ||
+            mountedCoordinator.Acknowledge(
+                1, bfvr::stereo::MountedStickRequestPhase::Setter, initialEvidence) !=
+                bfvr::stereo::MountedStickFrameDecision::Discard)
+        {
+            fwprintf(stderr, L"[FAIL] Failed setter did not latch Discard.\n");
+            exitCode = 1;
+            goto cleanup;
+        }
+        const auto finalizedDecision =
+            mountedCoordinator.Finalize(1, bfvr::stereo::MountedStickRequestEvidence{});
+        if (finalizedDecision != bfvr::stereo::MountedStickFrameDecision::Discard ||
+            bfvr::FinalizeMountedFrameForPresentation(
+                finalizedDecision, presentationPublished, clearPending) ||
+            presentationPublished || !clearPending)
+        {
+            fwprintf(stderr, L"[FAIL] Mounted finalization did not veto publication and pend clear.\n");
+            exitCode = 1;
+            goto cleanup;
+        }
+        for (const auto decision : {
+                 bfvr::stereo::MountedStickFrameDecision::Native,
+                 bfvr::stereo::MountedStickFrameDecision::Inactive})
+        {
+            bool published = true;
+            bool pending = false;
+            if (!bfvr::FinalizeMountedFrameForPresentation(decision, published, pending) ||
+                !published || pending)
+            {
+                fwprintf(stderr, L"[FAIL] Native/Inactive finalization changed publication flags.\n");
+                exitCode = 1;
+                goto cleanup;
+            }
+        }
+        auto freshNativeEvidence = initialEvidence;
+        freshNativeEvidence.proof.seatGeneration = 0;
+        if (mountedCoordinator.Begin(2, freshNativeEvidence) !=
+                bfvr::stereo::MountedStickFrameDecision::Native)
+        {
+            fwprintf(stderr, L"[FAIL] Fresh request did not recover as Native.\n");
+            exitCode = 1;
+            goto cleanup;
+        }
+        if (!bfvr::FinalizeMountedFrameForPresentation(
+                mountedCoordinator.Finalize(2, freshNativeEvidence),
+                presentationPublished,
+                clearPending) ||
+            presentationPublished || !clearPending)
+        {
+            fwprintf(stderr, L"[FAIL] Native recovery changed pending publication flags.\n");
+            exitCode = 1;
+            goto cleanup;
+        }
+    }
+
     // Isolated retained-menu GPU check on ONE additional hidden FP16 UI surface
     // (D3DFMT_A16B16G16R16F / DXGI_FORMAT_R16G16B16A16_FLOAT), created through
     // the existing createSharedTarget helper on the same hidden device. This
@@ -866,13 +948,20 @@ int wmain(int argc, wchar_t** argv)
         goto cleanup;
     }
     {
-        std::uint16_t menuColorPixel[4] = {};
-        std::memcpy(menuColorPixel, mapped.pData, sizeof(menuColorPixel));
-        const bool menuColorSeeded =
-            menuColorPixel[0] == 0x3C00 &&
-            menuColorPixel[1] == 0x3C00 &&
-            menuColorPixel[2] == 0x3C00 &&
-            menuColorPixel[3] == 0x3C00;
+        bool menuColorSeeded = true;
+        for (UINT y = 0; y < kHeight; ++y)
+        {
+            const auto* row = static_cast<const std::byte*>(mapped.pData) +
+                static_cast<std::size_t>(y) * mapped.RowPitch;
+            for (UINT x = 0; x < kWidth; ++x)
+            {
+                std::uint16_t components[4] = {};
+                std::memcpy(components, row + static_cast<std::size_t>(x) * sizeof(components), sizeof(components));
+                menuColorSeeded = menuColorSeeded &&
+                    components[0] == 0x3C00 && components[1] == 0x3C00 &&
+                    components[2] == 0x3C00 && components[3] == 0x3C00;
+            }
+        }
         context11->Unmap(menuColorStaging11, 0);
         if (!menuColorSeeded)
         {
@@ -881,7 +970,7 @@ int wmain(int argc, wchar_t** argv)
         }
     }
 
-    if (!bfvr::ShouldClearRetainedMenuColor(true, true, true))
+    if (!bfvr::ShouldClearRetainedMenuColor(true, true, clearPending))
     {
         fwprintf(stderr, L"[FAIL] Retained-menu clear predicate rejected pending clear.\n");
         goto cleanup;
@@ -918,13 +1007,20 @@ int wmain(int argc, wchar_t** argv)
         goto cleanup;
     }
     {
-        std::uint16_t menuColorPixel[4] = {};
-        std::memcpy(menuColorPixel, mapped.pData, sizeof(menuColorPixel));
-        const bool retainedMenuColorCleared =
-            menuColorPixel[0] == 0x0000 &&
-            menuColorPixel[1] == 0x0000 &&
-            menuColorPixel[2] == 0x0000 &&
-            menuColorPixel[3] == 0x0000;
+        bool retainedMenuColorCleared = true;
+        for (UINT y = 0; y < kHeight; ++y)
+        {
+            const auto* row = static_cast<const std::byte*>(mapped.pData) +
+                static_cast<std::size_t>(y) * mapped.RowPitch;
+            for (UINT x = 0; x < kWidth; ++x)
+            {
+                std::uint16_t components[4] = {};
+                std::memcpy(components, row + static_cast<std::size_t>(x) * sizeof(components), sizeof(components));
+                retainedMenuColorCleared = retainedMenuColorCleared &&
+                    components[0] == 0x0000 && components[1] == 0x0000 &&
+                    components[2] == 0x0000 && components[3] == 0x0000;
+            }
+        }
         context11->Unmap(menuColorStaging11, 0);
         if (!retainedMenuColorCleared)
         {
@@ -936,9 +1032,10 @@ int wmain(int argc, wchar_t** argv)
     wprintf(
         L"[PASS] Retained-menu FP16 UI surface verified: "
         L"%ux%u D3DFMT_A16B16G16R16F/DXGI_FORMAT_R16G16B16A16_FLOAT, "
-        L"seed=opaque-white, cleared=transparent.\n",
+        L"seed=opaque-white, cleared=transparent (%u pixels scanned).\n",
         kWidth,
-        kHeight);
+        kHeight,
+        kWidth * kHeight);
 
     wprintf(
         L"[PASS] D3D8->D3D9->D3D11 shared surface verified: "

@@ -32,13 +32,11 @@ bool FinalizeFrameTargets(void* device)
                     ? static_cast<std::uint64_t>(g_runtimeRenderRequest.sequence)
                     : 0u,
                 bfvr::stereo::MountedStickRequestEvidence{});
-        if (decision == bfvr::stereo::MountedStickFrameDecision::Discard ||
-            decision == bfvr::stereo::MountedStickFrameDecision::Experimental)
-        {
-            g_uiColorClearPending = true;
-            g_presentationFramePublished = false;
+        if (!bfvr::FinalizeMountedFrameForPresentation(
+                decision,
+                g_presentationFramePublished,
+                g_uiColorClearPending))
             return false;
-        }
     }
 
     const bool gpuSharedTargets =

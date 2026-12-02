@@ -45,6 +45,7 @@
 #include "stereo/StereoMath.h"
 #include "stereo/UiPointerMath.h"
 #include "stereo/MountedStickRequestCoordinator.h"
+#include "client/internal/D3D8MountedFrameFinalization.h"
 #include <MinHook.h>
 
 #include <windows.h>

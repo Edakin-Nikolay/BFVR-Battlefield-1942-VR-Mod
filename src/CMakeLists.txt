@@ -602,7 +602,7 @@ target_link_libraries(BFVRUserSettingsSeedWriter PRIVATE kernel32)
 target_link_libraries(BFVROpenXRProbe PRIVATE
   kernel32 ole32 gdi32 windowscodecs d3d11 dxgi d3dcompiler BFVRStereoMath)
 target_link_libraries(BFVRSharedTextureProducerProbe PRIVATE kernel32)
-target_link_libraries(BFVRD3D8To9SharedSurfaceProbe PRIVATE kernel32 user32)
+target_link_libraries(BFVRD3D8To9SharedSurfaceProbe PRIVATE kernel32 user32 BFVRStereoMath)
 target_link_libraries(BFVRAmbientOcclusionDepthProbe PRIVATE kernel32 user32)
 target_include_directories(BFVRSharedTextureProducerProbe PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}")
