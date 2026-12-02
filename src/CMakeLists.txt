@@ -117,8 +117,10 @@ if(BFVR_PRESENTER_ONLY)
     presenter/SharedControlChannel.cpp
     presenter/SharedTextureConsumer.cpp
     presenter/SharedTexturePerformanceSummary.cpp
+    presenter/SharedTextureRecoveryProbe.cpp
     settings/UserSettings.cpp
   )
+  target_link_libraries(BFVRSharedTextureConsumerProbe PRIVATE d3d9)
   add_executable(BFVRAmbientOcclusionGpuProbe
     presenter/BFVRAmbientOcclusionGpuProbe.cpp
     presenter/D3D11AmbientOcclusion.cpp

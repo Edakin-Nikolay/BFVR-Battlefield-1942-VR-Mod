@@ -1,5 +1,6 @@
 #include "presenter/SharedControlChannel.h"
 #include "presenter/SharedTextureConsumer.h"
+#include "presenter/SharedTextureRecoveryProbe.h"
 
 #include <windows.h>
 
@@ -403,6 +404,7 @@ int wmain(int argc, wchar_t** argv)
 {
     const wchar_t* channelName = nullptr;
     DWORD durationMs = 60000;
+    bool recoveryProbe = false;
     for (int index = 1; index < argc; ++index)
     {
         if (wcscmp(argv[index], L"--channel") == 0 && index + 1 < argc)
@@ -426,13 +428,28 @@ int wmain(int argc, wchar_t** argv)
                 return 2;
             }
         }
+        else if (wcscmp(argv[index], L"--recovery-probe") == 0)
+        {
+            recoveryProbe = true;
+        }
         else
         {
             fwprintf(
                 stderr,
-                L"Usage: BFVRSharedTextureConsumerProbe --channel <name> [--duration-ms <1000-120000>] [--log <path>]\n");
+                L"Usage: BFVRSharedTextureConsumerProbe (--channel <name> [--duration-ms <1000-120000>] | --recovery-probe) [--log <path>]\n");
             return 2;
         }
+    }
+    if (recoveryProbe && channelName != nullptr)
+    {
+        fwprintf(
+            stderr,
+            L"[FAIL] --channel cannot be combined with --recovery-probe.\n");
+        return 2;
+    }
+    if (recoveryProbe)
+    {
+        return bfvr::recovery::RunSharedTextureRecoveryProbe(g_output);
     }
     if (channelName == nullptr)
     {

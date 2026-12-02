@@ -6,6 +6,7 @@
 #include "stereo/MountedStickRequestCoordinator.h"
 #include "stereo/StereoMath.h"
 #include "stereo/MountedPoseCandidate.h"
+#include "stereo/VehicleMotionAimMath.h"
 
 #include <cmath>
 #include <cstdio>
@@ -40,6 +41,9 @@ using bfvr::stereo::D3D8MountedCurrentRequest;
 using bfvr::stereo::MountedPoseCandidate;
 using bfvr::stereo::BuildD3D8MountedPoseCandidate;
 using bfvr::stereo::ConfirmD3D8MountedSetterAgainstCandidate;
+using bfvr::stereo::VehicleMotionAimTracker;
+using bfvr::stereo::VehicleMotionAimOutput;
+using bfvr::stereo::UpdateVehicleMotionAim;
 
 constexpr float kTolerance = 0.0001F;
 constexpr float kHalfPi = 1.57079632679F;
@@ -2134,6 +2138,226 @@ bool TestMountedPoseCandidateConfirmRejectsZeroEpochSeqTag() noexcept
         *candidate, 5, 2, 9, station, 1.0, 1.0);
 }
 
+// CPU-only synthetic replay: manual activation consumes an explicit edge, the
+// pilot's station world is frozen before request N, and the candidate begins
+// only on the fresh request after N. This composes existing policies/helpers;
+// it does not model engine setter/gun authority, seat lifetime/ABA, or headset.
+bool TestMountedWorldLockSyntheticReplay() noexcept
+{
+    const auto limits = ValidStickLimits();
+    MountedStickCameraState policy{};
+    static_cast<void>(StepMountedStickCameraPolicy(
+        policy, StickInput(0, 9, 1, 1000000000LL), limits));
+    auto input = StickInput(1, 9, 2, 2000000000LL);
+    auto out = StepMountedStickCameraPolicy(policy, input, limits);
+    if (!out.operatorEdgeConsumed || !out.active || out.sampleIntegrated)
+        return false;
+
+    const Matrix4 frozenWorld = YawAt(0.0F, 4.0F, 2.0F, -3.0F);
+    const Matrix4 priorCamera = frozenWorld; // N camera == the explicitly frozen capture.
+    const auto station = frozenWorld;
+    const auto prior = MakePrior(2, 5, 9, priorCamera, station);
+    constexpr std::uint64_t kNeutralSequence = 5;
+    constexpr std::uint64_t kHmdSequence = 6;
+    constexpr std::uint64_t kFailureSequence = 7;
+    const bfvr::stereo::Pose head0{{0.0F, 1.6F, 0.0F},
+        {0.0F, 0.0F, 0.0F, 1.0F}};
+
+    // N has the same sequence as activation/prior and remains native; its camera
+    // matrix is the actual world frozen into every subsequent synthetic candidate.
+    MountedStickRequestCoordinator coordinator;
+    const auto native = RequestEvidence(0, true, priorCamera);
+    if (coordinator.Begin(2, native) != MountedStickFrameDecision::Native ||
+        coordinator.Finalize(2, native) != MountedStickFrameDecision::Native)
+        return false;
+
+    const auto makeCandidate = [&](std::uint64_t seq, const bfvr::stereo::Pose& head,
+                                   float yaw, float pitch) noexcept {
+        return BuildD3D8MountedPoseCandidate(
+            prior, MakeCurrent(seq, 5, 9, head0, head, yaw, pitch));
+    };
+    const auto runRequest = [&](std::uint64_t seq, const Matrix4& pose,
+                                Matrix4& callback) noexcept {
+        auto evidence = RequestEvidence(9, true, pose);
+        if (coordinator.Begin(seq, evidence) != MountedStickFrameDecision::Experimental)
+            return false;
+        Matrix4 snapshot{};
+        if (!coordinator.Snapshot(seq, snapshot) || !NearlyEqual(snapshot, pose))
+            return false;
+        evidence.cameraWorld = snapshot;
+        callback = snapshot;
+        return coordinator.Acknowledge(seq, MountedStickRequestPhase::Cull, evidence) ==
+                MountedStickFrameDecision::Experimental &&
+            coordinator.Acknowledge(seq, MountedStickRequestPhase::Setter, evidence) ==
+                MountedStickFrameDecision::Experimental &&
+            NearlyEqual(callback, pose) &&
+            coordinator.Finalize(seq, evidence) == MountedStickFrameDecision::Experimental;
+    };
+
+    // Grip-only request: hold stick and head neutral, then apply an actual
+    // synthetic grip delta to the native aim math. Live turret/camera changes;
+    // replaying the candidate from the original capture leaves its center fixed.
+    input = StickInput(1, 9, 3, 3000000000LL);
+    out = StepMountedStickCameraPolicy(policy, input, limits);
+    if (!out.sampleIntegrated || out.yawOffsetRad != 0.0F) return false;
+    VehicleMotionAimTracker grip{};
+    const auto signs = bfvr::stereo::CalibratedVehicleAimInputSigns(false, false);
+    const auto grip0 = UpdateVehicleMotionAim(grip, true, true, {0, 0, 0}, 1);
+    const auto grip1 = UpdateVehicleMotionAim(grip, true, true, {-0.01F, 0, 0}, 2);
+    const float gripNativeYaw = grip1.mouseLookX * signs.motionYaw;
+    const auto gripCandidate = makeCandidate(3, head0, 0.0F, 0.0F);
+    const Matrix4 liveGripCamera = Multiply(Yaw(gripNativeYaw), frozenWorld);
+    Matrix4 gripCenter{};
+    if (grip0.mouseLookX != 0.0F || std::fabs(gripNativeYaw + 0.7F) > kTolerance ||
+        !gripCandidate || !NearlyEqual(gripCandidate->capturedStationWorld, frozenWorld) ||
+        !runRequest(3, gripCandidate->pose, gripCenter) ||
+        !NearlyEqual(gripCenter, frozenWorld) || NearlyEqual(liveGripCamera, gripCenter))
+        return false;
+
+    // Stick-only request: grip is stationary, head unchanged. The known 0.15 rad
+    // yaw changes camera heading around the frozen station, not its translation.
+    input = StickInput(1, 9, 4, 4000000000LL, 0.5F, 0.0F);
+    out = StepMountedStickCameraPolicy(policy, input, limits);
+    if (!out.sampleIntegrated || std::fabs(out.yawOffsetRad - 0.15F) > kTolerance)
+        return false;
+    const auto gripStill = UpdateVehicleMotionAim(grip, true, true, {-0.01F, 0, 0}, 3);
+    const float stickNativeYaw = input.stickX * signs.stickYaw +
+        gripStill.mouseLookX * signs.motionYaw;
+    const auto stickCandidate = makeCandidate(4, head0, out.yawOffsetRad, out.pitchOffsetRad);
+    const auto expectedStickCamera = YawAt(0.15F, 4.0F, 2.0F, -3.0F);
+    Matrix4 stickCenter{};
+    if (gripStill.mouseLookX != 0.0F || std::fabs(stickNativeYaw - 0.5F) > kTolerance ||
+        !stickCandidate || !NearlyEqual(stickCandidate->pose, expectedStickCamera) ||
+        !NearlyEqual(stickCandidate->capturedStationWorld, frozenWorld) ||
+        !runRequest(4, stickCandidate->pose, stickCenter) ||
+        std::fabs(stickCenter.values[3][0] - 4.0F) > kTolerance ||
+        std::fabs(stickCenter.values[3][1] - 2.0F) > kTolerance ||
+        std::fabs(stickCenter.values[3][2] + 3.0F) > kTolerance)
+        return false;
+
+    // Neutral releases hold accumulated heading; duplicate sequence cannot
+    // integrate. These are policy semantics only (loss suspends; it does not arm/disarm).
+    input.predictedTimeNs = 5000000000LL;
+    if (StepMountedStickCameraPolicy(policy, input, limits).sampleIntegrated)
+        return false;
+    input.stickX = 0.0F;
+    input.requestSequence = 5;
+    input.predictedTimeNs = 6000000000LL;
+    out = StepMountedStickCameraPolicy(policy, input, limits);
+    if (std::fabs(out.yawOffsetRad - 0.15F) > kTolerance)
+        return false;
+
+    // Neutral head/neutral stick request holds the integrated heading.
+    const float neutralNativeYaw = input.stickX * signs.stickYaw +
+        gripStill.mouseLookX * signs.motionYaw;
+    const auto neutralCandidate = makeCandidate(
+        kNeutralSequence, head0, out.yawOffsetRad, out.pitchOffsetRad);
+    Matrix4 neutralCenter{};
+    if (std::fabs(neutralNativeYaw) > kTolerance || !neutralCandidate ||
+        !NearlyEqual(neutralCandidate->pose, stickCenter) ||
+        !runRequest(kNeutralSequence, neutralCandidate->pose, neutralCenter))
+        return false;
+
+    // HMD-only request keeps that same native command and frozen stick camera.
+    const bfvr::stereo::Pose movedHead{{0.2F, 1.6F, 0.0F}, head0.orientation};
+    const float hmdOnlyNativeYaw = input.stickX * signs.stickYaw +
+        gripStill.mouseLookX * signs.motionYaw;
+    const auto hmdCandidate = makeCandidate(
+        kHmdSequence, movedHead, out.yawOffsetRad, out.pitchOffsetRad);
+    const auto expectedHmdPose = bfvr::stereo::ComposeRuntimeHeadWithD3D8Camera(
+        neutralCenter, head0, movedHead, 1.0F);
+    const auto missingHead = makeCandidate(
+        kHmdSequence, head0, out.yawOffsetRad, out.pitchOffsetRad);
+    const auto doubleHead = expectedHmdPose
+        ? bfvr::stereo::ComposeRuntimeHeadWithD3D8Camera(
+            *expectedHmdPose, head0, movedHead, 1.0F)
+        : std::nullopt;
+    Matrix4 hmdCenter{};
+    if (std::fabs(hmdOnlyNativeYaw) > kTolerance || !hmdCandidate || !expectedHmdPose ||
+        !missingHead || !doubleHead ||
+        !NearlyEqual(hmdCandidate->pose, *expectedHmdPose) ||
+        NearlyEqual(hmdCandidate->pose, stickCenter) ||
+        NearlyEqual(hmdCandidate->pose, missingHead->pose) ||
+        NearlyEqual(hmdCandidate->pose, *doubleHead) ||
+        !runRequest(kHmdSequence, hmdCandidate->pose, hmdCenter) ||
+        !NearlyEqual(hmdCenter, hmdCandidate->pose))
+        return false;
+
+    // Both stereo eyes come from the callback's final camera center. Compare the
+    // production pose-pair path with the same frozen center converted to VIEW.
+    const auto hmdView = CameraWorldToView(hmdCenter);
+    const auto projection = bfvr::stereo::MakeD3D8ProjectionFromFovTangents(
+        {-1.0F, 1.0F, 1.0F, -1.0F}, 0.1F, 100.0F);
+    const auto movedEyes = bfvr::stereo::ComputeEyePoses(movedHead, 0.064F);
+    const bfvr::stereo::FovTangents fov{-1.0F, 1.0F, 1.0F, -1.0F};
+    if (!hmdView || !projection || !movedEyes ||
+        std::fabs(movedEyes->left.position.x - (movedHead.position.x - 0.032F)) > kTolerance ||
+        std::fabs(movedEyes->right.position.x - (movedHead.position.x + 0.032F)) > kTolerance)
+        return false;
+    const auto eyePair = bfvr::stereo::MakeRuntimePoseD3D8StereoPair(
+        *hmdView, *projection, movedHead, movedEyes->left, movedEyes->right,
+        fov, fov, 1.0F);
+    const auto directView = CameraWorldToView(stickCenter);
+    if (!directView) return false;
+    const auto independentPair = bfvr::stereo::MakeRuntimePoseD3D8StereoPair(
+        *directView, *projection, head0,
+        movedEyes->left, movedEyes->right, fov, fov, 1.0F);
+    if (!eyePair || !independentPair ||
+        !NearlyEqual(eyePair->leftView, independentPair->leftView) ||
+        !NearlyEqual(eyePair->rightView, independentPair->rightView))
+        return false;
+
+    // Pre-cull evidence loss keeps the request Native.
+    MountedStickRequestCoordinator missing;
+    auto noProof = RequestEvidence(9, false, frozenWorld);
+    if (missing.Begin(1, noProof) != MountedStickFrameDecision::Native ||
+        missing.Finalize(1, noProof) != MountedStickFrameDecision::Native)
+        return false;
+
+    // A real candidate/station confirmation mismatch is translated to missing
+    // proof. Later match cannot cure coordinator Discard. Host maps Discard to
+    // retained-UI clearing; this pure test does not assert host/UI execution.
+    MountedStickRequestCoordinator mismatch;
+    const auto mismatchCandidate = makeCandidate(kFailureSequence, movedHead, out.yawOffsetRad, out.pitchOffsetRad);
+    if (!mismatchCandidate ||
+        mismatch.Begin(kFailureSequence,
+            RequestEvidence(9, true, mismatchCandidate->pose)) !=
+            MountedStickFrameDecision::Experimental ||
+        mismatch.Acknowledge(kFailureSequence, MountedStickRequestPhase::Cull,
+            RequestEvidence(9, true, mismatchCandidate->pose)) !=
+            MountedStickFrameDecision::Experimental)
+        return false;
+    const Matrix4 changedStation = Multiply(Yaw(0.5F), Translation(20.0F, 5.0F, 12.0F));
+    const bool setterConfirmed = ConfirmD3D8MountedSetterAgainstCandidate(
+        *mismatchCandidate, 5, kFailureSequence, 9, changedStation, 0.01, 0.01);
+    auto changedEvidence = RequestEvidence(9, true, mismatchCandidate->pose);
+    changedEvidence.proof.poseComplete = setterConfirmed;
+    auto matchingEvidence = RequestEvidence(9, true, mismatchCandidate->pose);
+    if (setterConfirmed ||
+        mismatch.Acknowledge(kFailureSequence, MountedStickRequestPhase::Setter, changedEvidence) !=
+            MountedStickFrameDecision::Discard ||
+        !ConfirmD3D8MountedSetterAgainstCandidate(
+            *mismatchCandidate, 5, kFailureSequence, 9, frozenWorld, 0.01, 0.01) ||
+        mismatch.Acknowledge(kFailureSequence, MountedStickRequestPhase::Setter, matchingEvidence) !=
+            MountedStickFrameDecision::Discard ||
+        mismatch.Finalize(kFailureSequence, matchingEvidence) != MountedStickFrameDecision::Discard)
+        return false;
+
+    // Simulated anchor invalidation disables policy; same consumed edge cannot
+    // re-arm. Tracking/stick loss alone only suspends integration, not disarm.
+    input = StickInput(1, 9, 8, 8000000000LL, 0, 0, true, true, false);
+    out = StepMountedStickCameraPolicy(policy, input, limits);
+    if (out.active) return false;
+    input = StickInput(1, 9, 9, 9000000000LL);
+    out = StepMountedStickCameraPolicy(policy, input, limits);
+    if (out.active || out.operatorEdgeConsumed) return false;
+    MountedStickRequestCoordinator cancelled;
+    const auto cancelEvidence = RequestEvidence(9, true, frozenWorld);
+    return cancelled.Begin(10, cancelEvidence) == MountedStickFrameDecision::Experimental &&
+        cancelled.Cancel() &&
+        cancelled.Begin(10, cancelEvidence) == MountedStickFrameDecision::Inactive;
+}
+
 struct NamedTest
 {
     const char* name;
@@ -2241,6 +2465,7 @@ int main()
             TestMountedPoseCandidateSameTagCannotRuleOutABA},
         {"MountedPoseCandidateConfirmRejectsZeroEpochSeqTag",
             TestMountedPoseCandidateConfirmRejectsZeroEpochSeqTag},
+        {"MountedWorldLockSyntheticReplay", TestMountedWorldLockSyntheticReplay},
     };
 
     bool failed = false;
