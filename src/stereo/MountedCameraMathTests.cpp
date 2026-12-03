@@ -7,6 +7,7 @@
 #include "stereo/StereoMath.h"
 #include "stereo/MountedPoseCandidate.h"
 #include "stereo/VehicleMotionAimMath.h"
+#include "stereo/MountedFrustumCandidate.h"
 
 #include <cmath>
 #include <cstdio>
@@ -2358,6 +2359,8 @@ bool TestMountedWorldLockSyntheticReplay() noexcept
         cancelled.Begin(10, cancelEvidence) == MountedStickFrameDecision::Inactive;
 }
 
+#include "stereo/MountedFrustumCandidateTests.inl"
+
 struct NamedTest
 {
     const char* name;
@@ -2466,6 +2469,18 @@ int main()
         {"MountedPoseCandidateConfirmRejectsZeroEpochSeqTag",
             TestMountedPoseCandidateConfirmRejectsZeroEpochSeqTag},
         {"MountedWorldLockSyntheticReplay", TestMountedWorldLockSyntheticReplay},
+        {"MountedFrustumCandidateAnalyticalYawPlusPiOver2", TestMountedFrustumCandidateAnalyticalYawPlusPiOver2},
+        {"MountedFrustumCandidateIdentityUnchanged", TestMountedFrustumCandidateIdentityUnchanged},
+        {"MountedFrustumCandidateDifferentFrozenCameraChangesWorld", TestMountedFrustumCandidateDifferentFrozenCameraChangesWorld},
+        {"MountedFrustumCandidateInputUnchanged", TestMountedFrustumCandidateInputUnchanged},
+        {"MountedFrustumCandidatePriorWorldReuseDiffers", TestMountedFrustumCandidatePriorWorldReuseDiffers},
+        {"MountedFrustumCandidateRejectsBadPlaneLateInArray", TestMountedFrustumCandidateRejectsBadPlaneLateInArray},
+        {"MountedFrustumCandidateRejectsZeroNormal", TestMountedFrustumCandidateRejectsZeroNormal},
+        {"MountedFrustumCandidateRejectsNonfiniteCamera", TestMountedFrustumCandidateRejectsNonfiniteCamera},
+        {"MountedFrustumCandidateRejectsReflectedAndScaledCamera", TestMountedFrustumCandidateRejectsReflectedAndScaledCamera},
+        {"MountedFrustumCandidateRejectsNonunitNormal", TestMountedFrustumCandidateRejectsNonunitNormal},
+        {"MountedFrustumCandidateRejectsNonfiniteOffset", TestMountedFrustumCandidateRejectsNonfiniteOffset},
+        {"MountedFrustumCandidateFiniteInputOverflowRejected", TestMountedFrustumCandidateFiniteInputOverflowRejected},
     };
 
     bool failed = false;
@@ -2477,11 +2492,8 @@ int main()
             failed = true;
         }
     }
-    if (failed)
-    {
-        std::fprintf(stderr, "Mounted-camera math tests failed.\n");
-        return 1;
-    }
-    std::printf("Mounted-camera math tests passed.\n");
-    return 0;
+    std::fputs(failed ? "Mounted-camera math tests failed.\n"
+                      : "Mounted-camera math tests passed.\n",
+              failed ? stderr : stdout);
+    return failed ? 1 : 0;
 }
